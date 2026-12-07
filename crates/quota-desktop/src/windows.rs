@@ -13,7 +13,7 @@ use crate::desktop::{AppState, TrayControls, TRAY_ID};
 use crate::vibrancy::{
     apply_popover_vibrancy, apply_rect, install_pill_window_handlers, is_fullscreen_app_active,
     place_pill, place_pill_after_drag, position_popover, start_pill_move, target_monitor,
-    PillBounds, ScreenRect, POPOVER_MAX_HEIGHT,
+    PillBounds, PillPlacement, ScreenRect, POPOVER_MAX_HEIGHT,
 };
 
 const POPOVER_BLUR_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -34,6 +34,8 @@ pub struct WindowLayout {
     last_popover_blur: Option<Instant>,
     popover_blurred_to_pill: bool,
     pill_hovered: bool,
+    #[cfg(target_os = "windows")]
+    pill_hidden_natively: bool,
     pill_pointer_origin: Option<PhysicalPosition<i32>>,
     popover_hovered: bool,
     hover_popover: Option<HoverPopover>,
@@ -221,28 +223,40 @@ fn emit_visibility(window: &WebviewWindow, visible: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn set_native_visibility(
+    window: &WebviewWindow,
+    visible: bool,
+    release_hidden_focus: Option<fn(&WebviewWindow)>,
+) -> Result<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNA};
+
+    if window.is_visible()? == visible {
+        return Ok(false);
+    }
+    let visibility = if visible { SW_SHOWNA } else { SW_HIDE };
+    let hwnd = window.hwnd()?.0 as usize;
+    let native_window = window.clone();
+    window.run_on_main_thread(move || {
+        if let Some(release_focus) = release_hidden_focus.filter(|_| visible) {
+            release_focus(&native_window);
+        }
+        unsafe { ShowWindow(hwnd as _, visibility) };
+        if let Some(release_focus) = release_hidden_focus.filter(|_| !visible) {
+            release_focus(&native_window);
+        }
+    })?;
+    Ok(true)
+}
+
 fn set_popover_visible(popover: &WebviewWindow, visible: bool, preview: bool) -> Result<()> {
     #[cfg(target_os = "windows")]
     if preview {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNA};
-        if popover.is_visible()? == visible {
-            return Ok(());
+        // Keep Tao's visibility state hidden until the preview is promoted.
+        if set_native_visibility(popover, visible, Some(release_hidden_popover_focus))? {
+            emit_visibility(popover, visible)?;
         }
-        let visibility = if visible { SW_SHOWNA } else { SW_HIDE };
-        // Tao's regular show can activate a previously focused window. Pair the native
-        // preview show and hide so its regular visibility state stays hidden until promotion.
-        let hwnd = popover.hwnd()?.0 as usize;
-        let preview_window = popover.clone();
-        popover.run_on_main_thread(move || {
-            if visible {
-                release_hidden_popover_focus(&preview_window);
-            }
-            unsafe { ShowWindow(hwnd as _, visibility) };
-            if !visible {
-                release_hidden_popover_focus(&preview_window);
-            }
-        })?;
-        return emit_visibility(popover, visible);
+        return Ok(());
     }
     #[cfg(not(target_os = "windows"))]
     let _ = preview;
@@ -271,22 +285,27 @@ fn release_hidden_popover_focus(popover: &WebviewWindow) {
         if IsWindowVisible(hwnd) != 0 {
             return;
         }
+        let mut fallback_pill = None;
         // A hidden quick view can remain active in our queue when Windows has no foreground
         // window. Transfer that activation locally so a preview cannot inherit it.
         if GetActiveWindow() == hwnd {
             let app = popover.app_handle();
-            let next = ["pill", "dashboard"].iter().find_map(|label| {
-                app.get_webview_window(label)
-                    .filter(is_visible)
-                    .and_then(|window| window.hwnd().ok())
+            let next = ["pill", "dashboard"].into_iter().find_map(|label| {
+                let window = app.get_webview_window(label).filter(is_visible)?;
+                Some((label, window.hwnd().ok()?.0))
             });
-            if let Some(next) = next {
-                SetActiveWindow(next.0);
+            if let Some((label, next)) = next {
+                SetActiveWindow(next);
+                fallback_pill = (label == "pill").then_some(next);
             }
         }
         let focused = GetFocus();
-        if !focused.is_null() && GetAncestor(focused, GA_ROOT) == hwnd {
-            SetFocus(null_mut());
+        if !focused.is_null() {
+            let root = GetAncestor(focused, GA_ROOT);
+            // The capsule can take activation as a fallback without taking keyboard input.
+            if root == hwnd || fallback_pill == Some(root) {
+                SetFocus(null_mut());
+            }
         }
     }
 }
@@ -400,21 +419,25 @@ fn sync_dashboard_snapshot(app: &AppHandle, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn anchor_rect(app: &AppHandle, anchor: PopoverAnchor) -> Option<ScreenRect> {
-    match anchor {
-        PopoverAnchor::Tray(Some(rect)) => return Some(rect),
-        PopoverAnchor::Pill => {
-            if let Some(pill) = app.get_webview_window("pill").filter(is_visible) {
-                if let Ok(rect) = ScreenRect::from_window(&pill) {
-                    return Some(rect);
-                }
-            }
-        }
-        PopoverAnchor::Tray(None) => {}
+fn visible_pill_bounds(app: &AppHandle, layout: &WindowLayout) -> Option<ScreenRect> {
+    let pill = app.get_webview_window("pill").filter(is_visible)?;
+    let actual_bounds = || ScreenRect::from_window(&pill).ok();
+    let state = app.state::<AppState>();
+    if layout.pill_hovered || layout.pill_is_dragging(&state) {
+        return actual_bounds();
     }
-    app.tray_by_id(TRAY_ID)
-        .and_then(|tray| tray.rect().ok().flatten())
-        .map(ScreenRect::from_tray)
+    // Reserve the expanded bounds when the capsule is docked and can still expand.
+    state
+        .hub
+        .config()
+        .ok()
+        .filter(|config| config.desktop.pill_auto_dock)
+        .and_then(|config| pill_placement(app, &config.desktop, true).ok())
+        .map(|placement| ScreenRect {
+            origin: placement.position,
+            size: placement.size,
+        })
+        .or_else(actual_bounds)
 }
 
 fn layout_popover(app: &AppHandle, popover: &WebviewWindow, layout: &WindowLayout) -> Result<()> {
@@ -425,10 +448,21 @@ fn layout_popover(app: &AppHandle, popover: &WebviewWindow, layout: &WindowLayou
         .iter()
         .find(|w| w.label == "popover")
         .ok_or_else(|| anyhow!("找不到快查窗口配置"))?;
+    let pill = visible_pill_bounds(app, layout);
+    let anchor = match layout.popover_anchor {
+        PopoverAnchor::Pill => pill,
+        PopoverAnchor::Tray(rect) => rect,
+    }
+    .or_else(|| {
+        app.tray_by_id(TRAY_ID)
+            .and_then(|tray| tray.rect().ok().flatten())
+            .map(ScreenRect::from_tray)
+    });
     position_popover(
         app,
         popover,
-        anchor_rect(app, layout.popover_anchor),
+        anchor,
+        pill,
         config.width,
         layout.popover_height.unwrap_or(config.height as u32),
     )
@@ -729,12 +763,7 @@ fn pill_logical_size(app: &AppHandle) -> Result<(f64, f64)> {
     Ok((config.width, config.height))
 }
 
-fn apply_pill_position(
-    app: &AppHandle,
-    pill: &WebviewWindow,
-    config: &DesktopConfig,
-    hovered: bool,
-) -> Result<()> {
+fn pill_placement(app: &AppHandle, config: &DesktopConfig, hovered: bool) -> Result<PillPlacement> {
     let desired = config
         .pill_x
         .zip(config.pill_y)
@@ -746,19 +775,51 @@ fn apply_pill_position(
             size: tauri::PhysicalSize::new(1, 1),
         }),
     )?;
-    let placement = place_pill(
+    Ok(place_pill(
         PillBounds::from_monitor(&monitor),
         monitor.scale_factor(),
         pill_logical_size(app)?,
         desired,
         config.pill_auto_dock,
         hovered,
-    );
+    ))
+}
+
+fn apply_pill_position(
+    app: &AppHandle,
+    pill: &WebviewWindow,
+    config: &DesktopConfig,
+    hovered: bool,
+) -> Result<()> {
+    let placement = pill_placement(app, config, hovered)?;
     apply_rect(pill, placement.position, placement.size)
 }
 
 fn pill_should_be_visible(config: &DesktopConfig, fullscreen: bool) -> bool {
     config.show_pill && !(config.pill_hide_fullscreen && fullscreen)
+}
+
+fn set_pill_visible(
+    pill: &WebviewWindow,
+    visible: bool,
+    layout: &mut WindowLayout,
+) -> Result<bool> {
+    #[cfg(target_os = "windows")]
+    if !visible || layout.pill_hidden_natively {
+        // Pair the native hide and show. Tao keeps the pill logically visible for
+        // explicit focus requests, while a background restore uses SW_SHOWNA.
+        let changed = set_native_visibility(pill, visible, None)?;
+        if visible || changed {
+            layout.pill_hidden_natively = !visible;
+        }
+        if changed {
+            emit_visibility(pill, visible)?;
+        }
+        return Ok(changed);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = layout;
+    set_visible(pill, visible)
 }
 
 pub fn sync_pill(app: &AppHandle) -> Result<()> {
@@ -790,6 +851,10 @@ fn apply_pill_visibility(app: &AppHandle) -> Result<bool> {
     let config = state.hub.config()?.desktop;
     let fullscreen = config.show_pill && config.pill_hide_fullscreen && is_fullscreen_app_active();
     let visible = pill_should_be_visible(&config, fullscreen);
+    #[cfg(target_os = "windows")]
+    if app.get_webview_window("pill").is_none() {
+        layout.pill_hidden_natively = false;
+    }
     if !visible || !config.pill_hover_popover {
         close_hover_preview(app, &mut layout)?;
     }
@@ -797,7 +862,7 @@ fn apply_pill_visibility(app: &AppHandle) -> Result<bool> {
         layout.pill_hovered = false;
         layout.pill_pointer_origin = None;
         if let Some(pill) = app.get_webview_window("pill") {
-            set_visible(&pill, false)?;
+            set_pill_visible(&pill, false, &mut layout)?;
         }
         return Ok(false);
     }
@@ -806,7 +871,7 @@ fn apply_pill_visibility(app: &AppHandle) -> Result<bool> {
     if !dragging {
         apply_pill_position(app, &pill, &config, layout.pill_hovered)?;
     }
-    let shown = set_visible(&pill, true)?;
+    let shown = set_pill_visible(&pill, true, &mut layout)?;
     #[cfg(windows)]
     if !dragging {
         crate::taskbar::sync_pill_order(&pill)?;
@@ -900,6 +965,9 @@ fn finish_pill_move(
     state.hub.update_pill_position(expanded.x, expanded.y)?;
     layout.pill_hovered = hovered;
     apply_rect(pill, placement.position, placement.size)?;
+    if let Some(popover) = app.get_webview_window("popover").filter(is_visible) {
+        layout_popover(app, &popover, layout)?;
+    }
     #[cfg(windows)]
     crate::taskbar::sync_pill_order(pill)?;
     let action = (hovered && desktop.pill_hover_popover).then_some(HoverAction::Open);

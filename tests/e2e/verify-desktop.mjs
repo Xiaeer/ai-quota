@@ -460,6 +460,17 @@ try {
   await focusPill();
   await requireCall(dash, "plugin:window|set_focus", { label: "dashboard" });
   await until("focusing outside the pill and popover dismisses it", async () => !await popoverVisible());
+  const capsuleVisible = () => requireCall(pill, "plugin:window|is_visible", { label: "pill" });
+  await until("dashboard takes focus before hiding the pill", dashboardPageFocused);
+  await call("toggle_pill", { visible: false });
+  await until("pill hides while another window holds focus", async () => !await capsuleVisible());
+  await call("toggle_pill", { visible: true });
+  await until("pill returns without taking focus", capsuleVisible);
+  assert(await dashboardPageFocused(), "restoring the pill stole keyboard focus from the dashboard");
+  assert(await pill.evaluate("getComputedStyle(document.querySelector('.pill-window')).outlineStyle === 'none'"),
+    "restoring the pill drew a keyboard focus outline");
+  await focusPill();
+  await requireCall(dash, "plugin:window|set_focus", { label: "dashboard" });
   const pillPosition = () => requireCall(pill, "plugin:window|outer_position", { label: "pill" });
   const [dragWidth, dragHeight] = await pill.evaluate("[window.innerWidth, window.innerHeight]");
   const touchPoint = { x: dragWidth / 2, y: dragHeight / 2, id: 1 };

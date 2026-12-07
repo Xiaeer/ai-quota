@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+
 use anyhow::{anyhow, Result};
 use tauri::{AppHandle, Monitor, PhysicalPosition, PhysicalSize, Rect, WebviewWindow};
 
@@ -50,6 +52,13 @@ pub struct ScreenRect {
 }
 
 impl ScreenRect {
+    fn from_edges(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            origin: PhysicalPosition::new(left, top),
+            size: PhysicalSize::new(right.abs_diff(left), bottom.abs_diff(top)),
+        }
+    }
+
     pub fn from_tray(rect: Rect) -> Self {
         Self {
             origin: rect.position.to_physical(1.0),
@@ -270,6 +279,7 @@ pub fn position_popover(
     app: &AppHandle,
     popover: &WebviewWindow,
     anchor: Option<ScreenRect>,
+    pill: Option<ScreenRect>,
     logical_width: f64,
     content_height: u32,
 ) -> Result<()> {
@@ -297,24 +307,71 @@ pub fn position_popover(
         )
         .min(area.size.height),
     );
-    let desired = match anchor {
-        Some(anchor) => {
-            let gap = margin as i32;
-            let above = anchor.origin.y - gap - size.height as i32;
-            let below = anchor.bottom() + gap;
-            let y = if above >= area.origin.y || below + size.height as i32 > area.bottom() {
-                above
-            } else {
-                below
-            };
-            PhysicalPosition::new(anchor.right() - size.width as i32, y)
-        }
-        None => PhysicalPosition::new(
-            area.right() - size.width as i32,
-            area.bottom() - size.height as i32,
-        ),
-    };
-    apply_rect(popover, clamp_position(area, desired, size), size)
+    let placement = place_popover(area, anchor, pill, size, margin as i32);
+    apply_rect(popover, placement.origin, placement.size)
+}
+
+fn place_popover(
+    area: ScreenRect,
+    anchor: Option<ScreenRect>,
+    pill: Option<ScreenRect>,
+    size: PhysicalSize<u32>,
+    gap: i32,
+) -> ScreenRect {
+    let preferred = anchor
+        .and_then(|anchor| place_anchored_popover(area, anchor, size, gap))
+        .unwrap_or(ScreenRect {
+            origin: PhysicalPosition::new(
+                area.right().saturating_sub_unsigned(size.width),
+                area.bottom().saturating_sub_unsigned(size.height),
+            ),
+            size,
+        });
+    // A quick view opened from the tray can also cover the capsule.
+    pill.filter(|pill| preferred.overlap(*pill) > 0)
+        .and_then(|pill| place_anchored_popover(area, pill, size, gap))
+        .unwrap_or(preferred)
+}
+
+fn place_anchored_popover(
+    area: ScreenRect,
+    anchor: ScreenRect,
+    size: PhysicalSize<u32>,
+    gap: i32,
+) -> Option<ScreenRect> {
+    let (left, top) = (area.origin.x, area.origin.y);
+    let (right, bottom) = (area.right(), area.bottom());
+    let above = anchor.origin.y.saturating_sub(gap).clamp(top, bottom);
+    let below = anchor.bottom().saturating_add(gap).clamp(top, bottom);
+    let left_of_anchor = anchor.origin.x.saturating_sub(gap).clamp(left, right);
+    let right_of_anchor = anchor.right().saturating_add(gap).clamp(left, right);
+    let available = [
+        ScreenRect::from_edges(left, top, right, above),
+        ScreenRect::from_edges(left, below, right, bottom),
+        ScreenRect::from_edges(left, top, left_of_anchor, bottom),
+        ScreenRect::from_edges(right_of_anchor, top, right, bottom),
+    ];
+    // Keep the full width when possible so the quick view can scroll within a shorter window.
+    let (_, bounds, size) = available
+        .into_iter()
+        .enumerate()
+        .filter(|(_, bounds)| bounds.size.width > 0 && bounds.size.height > 0)
+        .map(|(index, bounds)| {
+            let size = PhysicalSize::new(
+                size.width.min(bounds.size.width),
+                size.height.min(bounds.size.height),
+            );
+            (index, bounds, size)
+        })
+        .max_by_key(|(index, _, size)| (size.width, size.height, Reverse(*index)))?;
+    let desired = PhysicalPosition::new(
+        anchor.right().saturating_sub_unsigned(size.width),
+        anchor.center().y.saturating_sub_unsigned(size.height / 2),
+    );
+    Some(ScreenRect {
+        origin: clamp_position(bounds, desired, size),
+        size,
+    })
 }
 
 pub fn apply_rect(
@@ -504,6 +561,56 @@ pub fn install_pill_window_handlers(window: &WebviewWindow) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tall_popover_fits_beside_capsules_on_either_edge() {
+        let area = ScreenRect::from_edges(-1912, 8, -8, 1032);
+        let size = PhysicalSize::new(472, 740);
+        for (pill_x, popover_x) in [(-232, -712), (-1912, -1680)] {
+            let pill = ScreenRect::from_edges(pill_x, 500, pill_x + 224, 536);
+            let popover = place_popover(area, Some(pill), Some(pill), size, 8);
+            assert_eq!(popover.origin.x, popover_x);
+            assert_eq!(popover.size, size);
+            assert_eq!(popover.overlap(pill), 0);
+            assert_eq!(popover.overlap(area), u64::from(size.width * size.height));
+        }
+    }
+
+    #[test]
+    fn popover_prefers_above_then_below_when_it_fits_vertically() {
+        let area = ScreenRect::from_edges(8, 8, 1912, 1032);
+        let size = PhysicalSize::new(472, 460);
+        for (pill_y, popover_y) in [(500, 32), (80, 124)] {
+            let pill = ScreenRect::from_edges(1688, pill_y, 1912, pill_y + 36);
+            let popover = place_popover(area, Some(pill), Some(pill), size, 8);
+            assert_eq!(popover.origin, PhysicalPosition::new(1440, popover_y));
+            assert_eq!(popover.size, size);
+        }
+    }
+
+    #[test]
+    fn popover_keeps_its_width_and_reduces_height_on_a_small_work_area() {
+        let area = ScreenRect::from_edges(8, 8, 632, 392);
+        let pill = ScreenRect::from_edges(208, 180, 432, 216);
+        let popover = place_popover(area, Some(pill), Some(pill), PhysicalSize::new(472, 384), 8);
+        assert_eq!(popover.origin, PhysicalPosition::new(8, 224));
+        assert_eq!(popover.size, PhysicalSize::new(472, 168));
+        assert_eq!(popover.overlap(pill), 0);
+    }
+
+    #[test]
+    fn tray_popover_repositions_if_it_would_cover_the_capsule() {
+        let area = ScreenRect::from_edges(8, 8, 1912, 1032);
+        let tray = ScreenRect::from_edges(1850, 1040, 1874, 1064);
+        let pill = ScreenRect::from_edges(1672, 976, 1896, 1012);
+        let size = PhysicalSize::new(472, 460);
+        let preferred = place_popover(area, Some(tray), None, size, 8);
+        assert!(preferred.overlap(pill) > 0);
+        let popover = place_popover(area, Some(tray), Some(pill), size, 8);
+        assert_eq!(popover.origin, PhysicalPosition::new(1424, 508));
+        assert_eq!(popover.size, size);
+        assert_eq!(popover.overlap(pill), 0);
+    }
 
     #[test]
     fn pill_right_dock_keeps_a_six_logical_pixel_strip_and_expands_inward() {
