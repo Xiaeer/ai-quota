@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-toggle-web-server"
+description = "Enables the toggle_web_server command without any pre-configured scope."
+commands.allow = ["toggle_web_server"]
+
+[[permission]]
+identifier = "deny-toggle-web-server"
+description = "Denies the toggle_web_server command without any pre-configured scope."
+commands.deny = ["toggle_web_server"]

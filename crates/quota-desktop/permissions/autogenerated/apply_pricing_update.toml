@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-apply-pricing-update"
+description = "Enables the apply_pricing_update command without any pre-configured scope."
+commands.allow = ["apply_pricing_update"]
+
+[[permission]]
+identifier = "deny-apply-pricing-update"
+description = "Denies the apply_pricing_update command without any pre-configured scope."
+commands.deny = ["apply_pricing_update"]

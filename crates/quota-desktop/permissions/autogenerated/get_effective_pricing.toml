@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-effective-pricing"
+description = "Enables the get_effective_pricing command without any pre-configured scope."
+commands.allow = ["get_effective_pricing"]
+
+[[permission]]
+identifier = "deny-get-effective-pricing"
+description = "Denies the get_effective_pricing command without any pre-configured scope."
+commands.deny = ["get_effective_pricing"]

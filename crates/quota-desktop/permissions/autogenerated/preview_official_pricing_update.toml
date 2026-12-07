@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-official-pricing-update"
+description = "Enables the preview_official_pricing_update command without any pre-configured scope."
+commands.allow = ["preview_official_pricing_update"]
+
+[[permission]]
+identifier = "deny-preview-official-pricing-update"
+description = "Denies the preview_official_pricing_update command without any pre-configured scope."
+commands.deny = ["preview_official_pricing_update"]

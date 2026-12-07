@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-focus-popover"
+description = "Enables the focus_popover command without any pre-configured scope."
+commands.allow = ["focus_popover"]
+
+[[permission]]
+identifier = "deny-focus-popover"
+description = "Denies the focus_popover command without any pre-configured scope."
+commands.deny = ["focus_popover"]

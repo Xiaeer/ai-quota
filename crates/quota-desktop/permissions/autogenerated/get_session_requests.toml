@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-session-requests"
+description = "Enables the get_session_requests command without any pre-configured scope."
+commands.allow = ["get_session_requests"]
+
+[[permission]]
+identifier = "deny-get-session-requests"
+description = "Denies the get_session_requests command without any pre-configured scope."
+commands.deny = ["get_session_requests"]

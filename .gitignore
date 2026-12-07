@@ -1,0 +1,22 @@
+/target
+/ui/node_modules
+/ui/dist
+
+# Local settings and provider data
+.ai-quota/
+.codex/
+.gemini/
+.env
+.env.*
+/config.toml
+/pricing.fetched.toml
+/pricing.override.toml
+
+*.jsonl
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.log
+.DS_Store
+Thumbs.db

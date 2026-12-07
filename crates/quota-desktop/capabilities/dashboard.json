@@ -1,0 +1,25 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "dashboard",
+  "description": "Dashboard snapshots and desktop settings",
+  "windows": [
+    "dashboard"
+  ],
+  "permissions": [
+    "allow-get-config",
+    "allow-get-dashboard-snapshot",
+    "allow-get-session-requests",
+    "allow-force-refresh",
+    "allow-save-config",
+    "allow-get-effective-pricing",
+    "allow-save-pricing-override",
+    "allow-delete-pricing-override",
+    "allow-preview-official-pricing-update",
+    "allow-apply-pricing-update",
+    "allow-setup-agy-statusline",
+    "allow-toggle-pill",
+    "allow-get-web-server-status",
+    "allow-toggle-web-server",
+    "allow-open-external-url"
+  ]
+}

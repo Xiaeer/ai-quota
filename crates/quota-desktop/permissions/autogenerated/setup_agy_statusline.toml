@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-agy-statusline"
+description = "Enables the setup_agy_statusline command without any pre-configured scope."
+commands.allow = ["setup_agy_statusline"]
+
+[[permission]]
+identifier = "deny-setup-agy-statusline"
+description = "Denies the setup_agy_statusline command without any pre-configured scope."
+commands.deny = ["setup_agy_statusline"]

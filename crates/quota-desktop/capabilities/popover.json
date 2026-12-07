@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "popover",
+  "description": "Local quick view data and window controls",
+  "windows": [
+    "popover"
+  ],
+  "permissions": [
+    "core:window:allow-is-visible",
+    "allow-get-dashboard-snapshot",
+    "allow-force-refresh",
+    "allow-focus-popover",
+    "allow-hide-popover",
+    "allow-resize-popover",
+    "allow-set-popover-hovered",
+    "allow-open-dashboard"
+  ]
+}

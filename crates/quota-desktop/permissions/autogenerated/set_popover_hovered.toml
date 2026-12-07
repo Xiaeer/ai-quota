@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-popover-hovered"
+description = "Enables the set_popover_hovered command without any pre-configured scope."
+commands.allow = ["set_popover_hovered"]
+
+[[permission]]
+identifier = "deny-set-popover-hovered"
+description = "Denies the set_popover_hovered command without any pre-configured scope."
+commands.deny = ["set_popover_hovered"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-pricing-override"
+description = "Enables the save_pricing_override command without any pre-configured scope."
+commands.allow = ["save_pricing_override"]
+
+[[permission]]
+identifier = "deny-save-pricing-override"
+description = "Denies the save_pricing_override command without any pre-configured scope."
+commands.deny = ["save_pricing_override"]

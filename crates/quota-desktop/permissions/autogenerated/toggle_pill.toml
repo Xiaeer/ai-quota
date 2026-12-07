@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-toggle-pill"
+description = "Enables the toggle_pill command without any pre-configured scope."
+commands.allow = ["toggle_pill"]
+
+[[permission]]
+identifier = "deny-toggle-pill"
+description = "Denies the toggle_pill command without any pre-configured scope."
+commands.deny = ["toggle_pill"]

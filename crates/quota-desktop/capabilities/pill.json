@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pill",
+  "description": "Floating pill controls and local snapshot",
+  "windows": [
+    "pill"
+  ],
+  "permissions": [
+    "core:window:allow-is-visible",
+    "allow-get-pill-snapshot",
+    "allow-toggle-popover",
+    "allow-set-pill-hovered",
+    "allow-update-pill-drag",
+    "allow-show-pill-menu"
+  ]
+}

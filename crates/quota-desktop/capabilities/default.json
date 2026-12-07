@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Shared desktop event subscriptions and preferences",
+  "windows": [
+    "pill",
+    "popover",
+    "dashboard"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-get-desktop-preferences"
+  ]
+}

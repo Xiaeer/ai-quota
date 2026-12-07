@@ -1,0 +1,20 @@
+[package]
+name = "quota-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-fast native CLI and Antigravity statusLine hook for ai-quota"
+
+[[bin]]
+name = "ai-quota-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+quota-core = { path = "../quota-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

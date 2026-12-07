@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-pill-hovered"
+description = "Enables the set_pill_hovered command without any pre-configured scope."
+commands.allow = ["set_pill_hovered"]
+
+[[permission]]
+identifier = "deny-set-pill-hovered"
+description = "Denies the set_pill_hovered command without any pre-configured scope."
+commands.deny = ["set_pill_hovered"]

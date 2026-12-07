@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/quota-core",
+    "crates/quota-cli",
+    "crates/quota-desktop",
+]
+
+[workspace.package]
+version = "0.1.10"
+edition = "2021"
+license = "MIT"
+authors = ["ai-quota"]
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+notify = "8"
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+toml = "0.8"
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
