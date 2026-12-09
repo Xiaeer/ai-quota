@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -448,16 +449,52 @@ fn patch_config_table(
 }
 
 pub fn write_string_atomic(path: &Path, contents: &str) -> Result<()> {
+    write_string_atomic_with_retry(path, contents, &[])
+}
+
+pub(crate) fn write_string_atomic_with_retry(
+    path: &Path,
+    contents: &str,
+    retry_delays_ms: &[u64],
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("创建目录失败: {}", parent.display()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).context("无法创建同目录临时文件")?;
+    let mut tmp = if cfg!(windows) {
+        // The rename preserves the staging file's attributes. Create it as a normal file.
+        tempfile::Builder::new().make_in(parent, |candidate| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(candidate)
+        })
+    } else {
+        tempfile::NamedTempFile::new_in(parent)
+    }
+    .context("无法创建同目录临时文件")?;
     tmp.write_all(contents.as_bytes())
         .context("写入临时文件失败")?;
     tmp.as_file().sync_all().context("同步临时文件失败")?;
-    tmp.persist(path)
-        .with_context(|| format!("原子替换失败: {}", path.display()))?;
+
+    // Close the write handle before renaming so it cannot block the next writer.
+    let mut temp_path = tmp.into_temp_path();
+    let mut delays = retry_delays_ms.iter();
+    let result = loop {
+        // On Windows, std's rename can replace a file held open with delete sharing.
+        match fs::rename(&temp_path, path) {
+            // Windows may report access denied or a sharing violation for a busy target.
+            Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32)) => {
+                let Some(&delay_ms) = delays.next() else {
+                    break Err(error);
+                };
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            result => break result,
+        }
+    };
+    result.with_context(|| format!("原子替换失败: {}", path.display()))?;
+    temp_path.disable_cleanup(true);
     Ok(())
 }

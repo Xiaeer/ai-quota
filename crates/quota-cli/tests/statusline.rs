@@ -43,6 +43,84 @@ fn statusline_reports_write_failure_and_recovers_cleanly() {
     assert!(!written.contains("fixtureOnly"));
 }
 
+#[cfg(windows)]
+#[test]
+fn statusline_replaces_snapshot_while_it_is_being_read() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("live.json");
+    fs::write(&target, "{}").unwrap();
+    let mut reader = fs::File::open(&target).unwrap();
+
+    let output = feed_path(&target);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.stdout.is_empty());
+
+    let mut previous_snapshot = String::new();
+    reader.read_to_string(&mut previous_snapshot).unwrap();
+    assert_eq!(previous_snapshot, "{}");
+    let snapshot: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+    assert_eq!(
+        snapshot["buckets"]["gemini-rolling-weekly"]["remaining_fraction"],
+        0.01
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn concurrent_statuslines_retry_a_busy_snapshot() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("live.json");
+    fs::write(&target, "{}").unwrap();
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&target)
+        .unwrap();
+
+    thread::scope(|scope| {
+        let first = scope.spawn(|| feed_path(&target));
+        let second = scope.spawn(|| feed_path(&target));
+
+        // Keep the snapshot open until a writer has started creating its replacement.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !first.is_finished()
+            && !second.is_finished()
+            && fs::read_dir(dir.path()).unwrap().count() == 1
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(30));
+        drop(reader);
+
+        for writer in [first, second] {
+            let output = writer.join().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!output.stdout.is_empty());
+        }
+    });
+
+    let snapshot: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+    assert_eq!(
+        snapshot["buckets"]["gemini-rolling-weekly"]["remaining_fraction"],
+        0.01
+    );
+}
+
 #[test]
 fn setup_updates_the_legacy_hook_and_runs_through_agys_shell() {
     let dir = tempfile::tempdir().unwrap();

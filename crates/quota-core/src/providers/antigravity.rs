@@ -19,7 +19,7 @@ use super::{
     sha256_hex, verify_file_anchor_after_scan, FileRecheck, LogFilePlan, ProviderScanOutput,
     QuotaProvider, ScanBatch, JSONL_HARD_LINE_BYTES,
 };
-use crate::config::{write_string_atomic, AntigravityConfig};
+use crate::config::{write_string_atomic, write_string_atomic_with_retry, AntigravityConfig};
 use crate::ledger::{Ledger, ScanScope};
 use crate::model::{
     AgyStatuslineState, ProviderId, QuotaBucketKind, QuotaSnapshot, QuotaSourceKind,
@@ -109,8 +109,9 @@ pub fn load_live_quota(path: &Path) -> Option<LiveQuotaSnapshot> {
 }
 
 pub fn save_live_quota(path: &Path, snapshot: &LiveQuotaSnapshot) -> Result<()> {
+    const RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80];
     let data = serde_json::to_string_pretty(snapshot)?;
-    write_string_atomic(path, &data)
+    write_string_atomic_with_retry(path, &data, RETRY_DELAYS_MS)
 }
 
 pub fn is_statusline_configured(settings_path: &Path) -> bool {
