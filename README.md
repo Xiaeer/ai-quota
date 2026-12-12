@@ -2,6 +2,8 @@
 
 统一本地只读 **Antigravity (`agy`) + Codex** Token 用量、额度剩余与 API 等价估值监控平台。
 
+下方的 WebUI 大盘截图和快查动图使用模拟数据。
+
 ![AI Quota 大盘，展示两个平台的额度、用量和 API 等效消耗趋势](docs/screenshots/dashboard.png)
 
 - **单一 Rust 核心 (`crates/quota-core`)**：事件驱动增量监听（`750ms` 防抖 + `5s` 最小间隔 + `30s` 空闲兜底）、统一 SQLite 持久化账本（`~/.ai-quota/ledger.sqlite`）、声明式历史分段定价、四维决策引擎。
@@ -23,7 +25,7 @@
 
 - **100% 纯本地只读**：不挂代理、不拦截协议、不注入进程、不读取 Google/OpenAI 鉴权凭证或 Cookie、不持久化对话正文或代码。
 - 只读复制 `~/.codex/logs_2.sqlite` 及所需的 WAL 或回滚日志，SQLite 仅打开隔离副本。下次启动会回收已退出实例的新版临时副本。
-- 日常运行零网络请求；仅当手动点击「检查官方价格更新」时，向公开官方价格文档页发起只读 GET 并先弹出 Diff 预览，经确认后才写入 `~/.ai-quota/pricing.fetched.toml`。
+- 日常运行零网络请求；仅当手动点击「检查官方价格更新」时，向公开官方价格文档页发起只读 GET 并先弹出 Diff 预览，可识别的新模型会在预览中标为「新增」，经确认后才写入 `~/.ai-quota/pricing.fetched.toml`；关闭或取消不会写入。官网未单列缓存写入价时，预览沿用项目估算（输入价 × 1.25）。
 
 ## 本地价格覆盖
 

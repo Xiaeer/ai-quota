@@ -671,3 +671,237 @@ inputPerM = 7.0
         3.0
     );
 }
+
+#[test]
+fn gpt_6_3_astra_launch_tiers_and_full_request_long_context() {
+    const MODEL: &str = "gpt-6.3-astra";
+    let catalog = PricingCatalog::builtin_only();
+    let launch = ts("2026-12-11T00:00:00Z");
+
+    for tier in [ServiceTier::Standard, ServiceTier::Fast] {
+        assert!(catalog.resolve(MODEL, launch - 1, tier).is_none());
+        let p = catalog
+            .resolve("openai/gpt-6.3-astra-2026-12-11", launch, tier)
+            .unwrap();
+        assert_eq!(p.normalized_model, MODEL);
+        assert_eq!(p.service_tier, tier);
+    }
+    for tier in [ServiceTier::Flex, ServiceTier::Ultrafast] {
+        assert!(catalog.resolve(MODEL, launch, tier).is_none());
+    }
+    assert!(catalog
+        .resolve("gpt-6.3-astra-healthcare", launch, ServiceTier::Standard)
+        .is_none());
+
+    // Rates per million: input, cached input, 30-minute cache write, output.
+    for (tier, extra, rates) in [
+        (ServiceTier::Standard, 0, [8.0, 0.4, 10.0, 40.0]),
+        (ServiceTier::Standard, 1, [16.0, 0.8, 20.0, 60.0]),
+        (ServiceTier::Fast, 0, [16.0, 0.8, 20.0, 80.0]),
+        (ServiceTier::Fast, 1, [32.0, 1.6, 40.0, 120.0]),
+    ] {
+        let event = UsageEvent {
+            id: "test".into(),
+            provider: ProviderId::Codex,
+            source: "rollout".into(),
+            session_id: "s".into(),
+            session_title: None,
+            timestamp_ms: ts("2026-12-12T00:00:00Z"),
+            model: MODEL.into(),
+            service_tier: tier,
+            uncached_input_tokens: 70_000 + extra,
+            cache_read_tokens: 200_000,
+            cache_write_tokens: 2_000,
+            output_tokens: 10_000,
+            reasoning_tokens: 2_000,
+            duration_ms: None,
+            output_duration_ms: None,
+            response_end_ms: None,
+            response_received_at_ms: None,
+            limit_ids: vec![],
+            source_path: "r.jsonl".into(),
+            source_line: 1,
+        };
+        let result = catalog.calculate_event(&event);
+        assert!(result.is_priced && !result.is_estimated);
+        assert_eq!(result.long_context_applied, extra == 1);
+        let [input, read, write, output] = rates;
+        let costs = result.token_costs;
+        let expected_input = event.uncached_input_tokens as f64 * input / 1_000_000.0;
+        assert!((costs.uncached_input_usd - expected_input).abs() < 1e-9);
+        assert!((costs.cached_input_usd - 0.2 * read).abs() < 1e-9);
+        assert!((costs.cache_write_input_usd - 0.002 * write).abs() < 1e-9);
+        assert!((costs.output_usd - 0.01 * output).abs() < 1e-9);
+        let total = expected_input + 0.2 * read + 0.002 * write + 0.01 * output;
+        assert!((result.total_usd - total).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn builtin_catalog_invariants_hold_for_every_model() {
+    use quota_core::pricing::{normalize_model_id, CatalogFile, DEFAULT_PRICING_TOML};
+    use std::collections::HashSet;
+
+    let file: CatalogFile = toml::from_str(DEFAULT_PRICING_TOML).unwrap();
+    assert_eq!(file.schema_version, 1);
+    assert!(
+        chrono::NaiveDate::parse_from_str(&file.catalog_date, "%Y-%m-%d").is_ok(),
+        "catalog_date must be YYYY-MM-DD"
+    );
+    assert!(!file.models.is_empty());
+
+    let catalog = PricingCatalog::builtin_only();
+    let mut seen_keys = HashSet::new();
+    let default_at = ts(&format!("{}T00:00:00Z", file.catalog_date));
+
+    for spec in &file.models {
+        let id = normalize_model_id(&spec.id);
+        assert!(!id.is_empty());
+        assert!(
+            seen_keys.insert(id.clone()),
+            "duplicate built-in model id: {id}"
+        );
+        assert!(
+            matches!(spec.match_mode.as_str(), "prefix" | "exact_or_dated"),
+            "invalid match_mode for {id}: {}",
+            spec.match_mode
+        );
+        assert!(!spec.periods.is_empty(), "{id} must have at least one period");
+
+        let mut prev_end: Option<i64> = None;
+        let mut earliest_from: Option<i64> = None;
+        let mut latest_from: Option<i64> = None;
+        for period in &spec.periods {
+            assert!(
+                period.input_per_m > 0.0
+                    && period.cache_read_per_m >= 0.0
+                    && period.cache_read_per_m <= period.input_per_m
+                    && period.cache_write_per_m >= 0.0
+                    && period.output_per_m >= period.input_per_m,
+                "suspicious rates on {id}/{}",
+                period.version
+            );
+            let from = period.effective_from.as_deref().map(ts);
+            let to = period.effective_to.as_deref().map(ts);
+            if let (Some(f), Some(t)) = (from, to) {
+                assert!(f < t, "non-positive period window on {id}/{}", period.version);
+            }
+            if let (Some(pe), Some(f)) = (prev_end, from) {
+                assert!(pe <= f, "overlapping periods on {id}/{}", period.version);
+            }
+            if let Some(f) = from {
+                earliest_from = Some(earliest_from.map_or(f, |cur| cur.min(f)));
+                latest_from = Some(latest_from.map_or(f, |cur| cur.max(f)));
+            }
+            prev_end = to;
+        }
+
+        let active_ms = latest_from.map_or(default_at, |from| from.max(default_at));
+        if spec.periods.iter().all(|p| p.effective_from.is_some()) {
+            let launch = earliest_from.unwrap();
+            assert!(
+                catalog
+                    .resolve(&id, launch - 1, ServiceTier::Standard)
+                    .is_none(),
+                "{id} must remain unpriced before launch"
+            );
+        }
+
+        let resolved = catalog
+            .resolve(&id, active_ms, ServiceTier::Standard)
+            .unwrap_or_else(|| panic!("{id} failed to resolve at {active_ms}"));
+        assert_eq!(resolved.normalized_model, id);
+        assert_eq!(resolved.source, "built-in");
+
+        for alias in &spec.aliases {
+            let norm_alias = normalize_model_id(alias);
+            assert!(
+                seen_keys.insert(norm_alias.clone()),
+                "duplicate alias or id collision: {norm_alias}"
+            );
+            let via_alias = catalog
+                .resolve(&norm_alias, active_ms, ServiceTier::Standard)
+                .unwrap_or_else(|| panic!("alias {norm_alias} failed to resolve for {id}"));
+            assert_eq!(via_alias.normalized_model, id);
+        }
+
+        let fast_at = spec
+            .fast_effective_from
+            .as_deref()
+            .map(ts)
+            .map_or(active_ms, |f| active_ms.max(f));
+        assert_eq!(
+            catalog.resolve(&id, fast_at, ServiceTier::Fast).is_some(),
+            spec.fast_multiplier.is_some(),
+            "Fast tier mismatch for {id}"
+        );
+        assert_eq!(
+            catalog.resolve(&id, active_ms, ServiceTier::Flex).is_some(),
+            spec.flex_multiplier.is_some(),
+            "Flex tier mismatch for {id}"
+        );
+        if spec.ultrafast_tiers.is_empty() {
+            assert!(
+                catalog
+                    .resolve(&id, active_ms, ServiceTier::Ultrafast)
+                    .is_none(),
+                "{id} unexpectedly resolved Ultrafast"
+            );
+        } else {
+            for uf in &spec.ultrafast_tiers {
+                let uf_at = uf
+                    .effective_from
+                    .as_deref()
+                    .map(ts)
+                    .map_or(active_ms, |f| f.max(earliest_from.unwrap_or(f)));
+                assert!(
+                    catalog.resolve(&id, uf_at, ServiceTier::Ultrafast).is_some(),
+                    "{id} failed Ultrafast at {uf_at}"
+                );
+            }
+        }
+
+        if let Some(threshold) = spec.long_context_threshold {
+            assert!(threshold > 0, "invalid long_context_threshold for {id}");
+            let has_explicit = spec.long_input_per_m.is_some();
+            let has_mult = spec.long_context_input_multiplier.is_some_and(|m| m > 1.0)
+                || spec.long_context_output_multiplier.is_some_and(|m| m > 1.0);
+            assert!(
+                has_explicit || has_mult,
+                "{id} sets long_context_threshold without long-context rates or multipliers"
+            );
+            let provider = if spec.vendor.eq_ignore_ascii_case("OpenAI") {
+                ProviderId::Codex
+            } else {
+                ProviderId::Antigravity
+            };
+            let make_ev = |input_tokens| UsageEvent {
+                id: "inv".into(),
+                provider,
+                source: "test".into(),
+                session_id: "s".into(),
+                session_title: None,
+                timestamp_ms: active_ms,
+                model: id.clone(),
+                service_tier: ServiceTier::Standard,
+                uncached_input_tokens: input_tokens,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                output_tokens: 1_000,
+                reasoning_tokens: 0,
+                duration_ms: None,
+                output_duration_ms: None,
+                response_end_ms: None,
+                response_received_at_ms: None,
+                limit_ids: vec![],
+                source_path: "t.jsonl".into(),
+                source_line: 1,
+            };
+            let at_th = catalog.calculate_event(&make_ev(threshold));
+            let over_th = catalog.calculate_event(&make_ev(threshold + 1));
+            assert!(!at_th.long_context_applied, "{id} triggered long context at threshold");
+            assert!(over_th.long_context_applied, "{id} missed long context above threshold");
+            assert!(over_th.total_usd > at_th.total_usd);
+        }
+    }
+}

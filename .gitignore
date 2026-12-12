@@ -20,3 +20,36 @@
 *.log
 .DS_Store
 Thumbs.db
+
+# Local databases, captures and backups
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite3
+*.sqlite3-*
+*.bak
+*.dmp
+*.har
+*.bundle
+/docs/screenshots/*
+!/docs/screenshots/dashboard.png
+!/docs/screenshots/quick-view.gif
+
+# Private keys and signing credentials
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+.auth/
+/credentials.json
+/auth.json
+id_rsa
+id_ed25519
+
+# Local editor and tool settings
+.vscode/
+.idea/
+*.local

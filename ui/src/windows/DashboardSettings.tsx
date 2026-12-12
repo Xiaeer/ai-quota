@@ -53,6 +53,10 @@ export function DashboardSettings({
   const [checkingPricing, setCheckingPricing] = useState(false);
   const [applyingPricing, setApplyingPricing] = useState(false);
   const [diffReport, setDiffReport] = useState<PricingDiffReport | null>(null);
+  const addedPricingCount = diffReport?.entries.filter((entry) => entry.status === "added").length ?? 0;
+  const sortedDiffEntries = diffReport
+    ? [...diffReport.entries].sort((a, b) => diffStatusRank(a.status) - diffStatusRank(b.status))
+    : [];
 
   // Inline price override form
   const [editModelId, setEditModelId] = useState("");
@@ -704,13 +708,19 @@ export function DashboardSettings({
               <div>
                 <h3 className="text-base font-semibold">官方价格页 Diff 预览（确认后再应用）</h3>
                 <p className="mt-0.5 text-xs text-quota-secondary">
-                  单价以 USD / 百万 Token 计。本地单价覆盖仍优先生效。
+                  单价以 USD / 百万 Token 计。本地单价覆盖仍优先生效。官网未单列缓存写入价时，按输入价的 1.25 倍估算。
                 </p>
+                {addedPricingCount > 0 && (
+                  <p className="mt-1 text-xs text-quota-secondary">
+                    发现 {addedPricingCount} 个新模型。确认后才会添加到本地价格表。
+                  </p>
+                )}
               </div>
               <button
                 type="button"
+                disabled={applyingPricing}
                 onClick={() => setDiffReport(null)}
-                className="rounded-md px-2.5 py-1 text-sm text-quota-secondary hover:bg-quota-hover hover:text-quota-primary cursor-pointer"
+                className="rounded-md px-2.5 py-1 text-sm text-quota-secondary hover:bg-quota-hover hover:text-quota-primary disabled:opacity-40 cursor-pointer"
               >
                 关闭
               </button>
@@ -761,9 +771,19 @@ export function DashboardSettings({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-quota-border num-tabular">
-                    {diffReport.entries.map((e) => (
+                    {sortedDiffEntries.map((e) => (
                       <tr key={e.modelId}>
-                        <td className="py-2 font-sans">{e.displayName}</td>
+                        <td className="py-2 font-sans">
+                          <span>{e.displayName}</span>
+                          {e.status === "added" && (
+                            <div className="break-all text-xs text-quota-secondary">
+                              <span>{e.vendor}</span>
+                              {e.displayName !== e.modelId && (
+                                <span className="ml-1.5 font-mono">{e.modelId}</span>
+                              )}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2 text-right text-quota-secondary">
                           {e.current ? <PricingRates rates={e.current} /> : "—"}
                         </td>
@@ -798,8 +818,9 @@ export function DashboardSettings({
             <div className="mt-4 flex justify-end gap-2 border-t border-quota-border pt-3">
               <button
                 type="button"
+                disabled={applyingPricing}
                 onClick={() => setDiffReport(null)}
-                className="rounded-lg border border-quota-border bg-quota-surface px-4 py-1.5 text-sm text-quota-primary hover:bg-quota-hover cursor-pointer"
+                className="rounded-lg border border-quota-border bg-quota-surface px-4 py-1.5 text-sm text-quota-primary hover:bg-quota-hover disabled:opacity-40 cursor-pointer"
               >
                 取消
               </button>
@@ -809,7 +830,7 @@ export function DashboardSettings({
                 onClick={() => void handleApplyPricing()}
                 className="rounded-lg border border-quota-cdx-border bg-quota-cdx-soft px-4 py-1.5 text-sm font-medium text-quota-cdx-text hover:bg-quota-cdx-hover disabled:opacity-40 cursor-pointer"
               >
-                确认应用变更
+                {applyingPricing ? "正在应用..." : addedPricingCount > 0 ? "确认新增并应用" : "确认应用变更"}
               </button>
             </div>
           </div>
@@ -864,13 +885,25 @@ function StatuslineState({ provider }: { provider: ProviderView | undefined }) {
   );
 }
 
+function diffStatusRank(status: "added" | "changed" | "unchanged"): number {
+  if (status === "added") return 0;
+  if (status === "changed") return 1;
+  return 2;
+}
+
+function formatRateValue(value: number): string {
+  return String(Number(value.toFixed(6)));
+}
+
 function PricingRates({ rates, previous }: { rates: PricingRateTuple; previous?: PricingRateTuple | null }) {
   return (
     <dl className="grid grid-cols-[auto_auto] justify-end gap-x-2 gap-y-0.5 whitespace-nowrap">
       {pricingFields.map(({ key, label }) => (
         <Fragment key={key}>
           <dt className="text-quota-secondary">{label}</dt>
-          <dd className={previous && previous[key] !== rates[key] ? "font-medium text-quota-warn" : ""}>${rates[key]}</dd>
+          <dd className={previous && Math.abs(previous[key] - rates[key]) > 1e-6 ? "font-medium text-quota-warn" : ""}>
+            ${formatRateValue(rates[key])}
+          </dd>
         </Fragment>
       ))}
     </dl>

@@ -805,7 +805,8 @@ fn merge_fetched_periods(
 
 fn is_dated_snapshot_of(candidate: &str, base: &str) -> bool {
     static DATE_TAIL_RE: OnceLock<Regex> = OnceLock::new();
-    let re = DATE_TAIL_RE.get_or_init(|| Regex::new(r"^-\d{4}-\d{2}-\d{2}$").unwrap());
+    let re = DATE_TAIL_RE
+        .get_or_init(|| Regex::new(r"^(?:-\d{4}-\d{2}-\d{2}|-\d{8})$").unwrap());
     candidate
         .strip_prefix(base)
         .is_some_and(|suffix| re.is_match(suffix))
@@ -1050,40 +1051,27 @@ pub struct ParsedOfficialModelRate {
     pub source_url: String,
 }
 
-fn contains_model_token(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let bytes = haystack.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = haystack[offset..].find(needle) {
-        let start = offset + rel;
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_model_ident_char(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_model_ident_char(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
-fn is_model_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
-}
-
 /// Classifies whether a heading, table header, or row label refers to Standard (`Some(true)`),
-/// a non-Standard service tier like Flex/Batch/Priority/Fast/Ultrafast (`Some(false)`),
-/// or is tier-neutral (`None`).
+/// a non-Standard service tier like Flex/Batch/Priority/Fast/Ultrafast/Background or
+/// Long-Context / Fine-Tuning (`Some(false)`), or is tier-neutral (`None`).
 fn classify_service_tier_hint(text: &str) -> Option<bool> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("long context")
+        || lower.contains("long-context")
+        || lower.contains("fine-tuning")
+        || lower.contains("fine tuning")
+        || lower.contains("finetuning")
+    {
+        return Some(false);
+    }
     let mut saw_standard = false;
     for raw_tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
         if raw_tok.is_empty() {
             continue;
         }
         match raw_tok.to_ascii_lowercase().as_str() {
-            "flex" | "batch" | "priority" | "fast" | "ultrafast" | "scale" => {
+            "flex" | "batch" | "priority" | "fast" | "ultrafast" | "scale" | "background"
+            | "training" => {
                 return Some(false);
             }
             "standard" => {
@@ -1106,235 +1094,879 @@ fn push_heading_tier(stack: &mut Vec<(u8, Option<bool>)>, level: u8, hint: Optio
     stack.push((level, hint));
 }
 
-fn stack_allows_standard(stack: &[(u8, Option<bool>)]) -> bool {
+fn heading_tier(stack: &[(u8, Option<bool>)]) -> Option<bool> {
     for (_, hint) in stack.iter().rev() {
         if let Some(is_std) = hint {
-            return *is_std;
+            return Some(*is_std);
         }
     }
-    true
+    None
 }
 
-/// Pure parser (unit-testable offline) that extracts Standard-tier USD/1M token rows from
-/// official HTML or Markdown documentation tables using longest-name token-boundary matching
-/// and hierarchical heading/row service-tier filtering (so neutral subheadings like "Text models"
-/// under a Flex section still inherit Flex and never overwrite Standard base rates).
+fn pane_tier(stack: &[(usize, Option<bool>)]) -> Option<bool> {
+    let mut saw_standard = false;
+    for (_, hint) in stack {
+        match hint {
+            Some(false) => return Some(false),
+            Some(true) => saw_standard = true,
+            None => {}
+        }
+    }
+    saw_standard.then_some(true)
+}
+
+fn combine_tiers(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (None, None) => None,
+    }
+}
+
+fn rates_close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-6
+}
+
+fn is_missing_rate_placeholder(cell: &str) -> bool {
+    let trimmed = cell.trim().to_ascii_lowercase();
+    matches!(
+        trimmed.as_str(),
+        "" | "-" | "—" | "–" | "n/a" | "na" | "none" | "not available"
+    )
+}
+
+/// A Standard base rate is one scalar per token kind. Never shift later prices
+/// into missing cells or interpret a price range, per-minute charge, etc. as tokens.
+fn official_usd(cell: &str) -> Option<f64> {
+    static PRICE: OnceLock<Regex> = OnceLock::new();
+    let re = PRICE.get_or_init(|| {
+        Regex::new(r"(?i)^\$\s*([0-9]+(?:\.[0-9]+)?)(?:\s*/\s*(?:mtok|1m(?: tokens)?))?$").unwrap()
+    });
+    let price = re.captures(cell)?[1].parse().ok()?;
+    is_valid_rate(price).then_some(price)
+}
+
+fn official_label(cell: &str) -> &str {
+    let text = cell.trim_matches(['*', '~', '`', ' ']);
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some((label, after)) = rest.split_once("](") {
+            // Only unwrap a standalone Markdown link; keep trailing suffixes such as
+            // "[gpt-98.9](/m) (Fast)" or "[A](/a) / [B](/b)" intact for tier/ambiguity checks.
+            if let Some(url) = after.strip_suffix(')') {
+                if !url.contains(')') {
+                    return label.trim_matches(['*', '`', ' ']);
+                }
+            }
+        }
+    }
+    text.trim_matches(['*', '`', ' '])
+}
+
+fn is_ui_status_badge_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "new"
+            | "legacy"
+            | "deprecated"
+            | "recommended"
+            | "beta"
+            | "latest"
+            | "popular"
+            | "updated"
+            | "featured"
+    )
+}
+
+fn is_excluded_discovered_model_id(id: &str) -> bool {
+    let tokens: Vec<&str> = id.split('-').collect();
+    if tokens
+        .last()
+        .is_some_and(|last| matches!(*last, "new" | "legacy" | "deprecated" | "recommended" | "latest"))
+    {
+        return true;
+    }
+    tokens.iter().any(|tok| {
+        matches!(
+            *tok,
+            "audio"
+                | "realtime"
+                | "transcribe"
+                | "tts"
+                | "image"
+                | "video"
+                | "embedding"
+                | "embeddings"
+                | "moderation"
+                | "whisper"
+                | "dall"
+                | "sora"
+                | "search"
+                | "computer"
+                | "diarize"
+        )
+    })
+}
+
+fn canonical_hyphenated_label(label: &str) -> (String, String) {
+    let normalized = label.replace(['‐', '‑', '–', '—', '−'], "-");
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let id = normalize_model_id(&collapsed.replace(' ', "-"));
+    (id, collapsed)
+}
+
+/// Match whole labels before consulting the catalog. In particular "GPT-5.4 X"
+/// must not update "GPT-5.4", even though it begins with an existing display name.
+fn official_model(
+    catalog: &PricingCatalog,
+    vendor: &str,
+    label: &str,
+) -> Option<(String, String, bool)> {
+    static MODEL: OnceLock<Regex> = OnceLock::new();
+    static SNAPSHOT: OnceLock<Regex> = OnceLock::new();
+    let model = MODEL.get_or_init(|| {
+        Regex::new(concat!(
+            r"^(?:(?P<openai>gpt-[0-9]+[a-z]?|o[0-9]+|codex-[0-9]+)",
+            r"|(?P<google>gemini-[0-9]+)",
+            r"|(?P<anthropic>claude-(?:[a-z]+-)?[0-9]+))",
+            r"(?:\.[0-9]+)*(?:-[a-z0-9]+(?:\.[0-9]+)*)*$"
+        ))
+        .unwrap()
+    });
+    let snapshot = SNAPSHOT
+        .get_or_init(|| Regex::new(r"(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8})$").unwrap());
+    let (id, normalized) = canonical_hyphenated_label(label);
+    // A display name may contain a few words, not a caption, URL, or paragraph.
+    if normalized.is_empty() || normalized.contains('/') || normalized.split_whitespace().count() > 4
+    {
+        return None;
+    }
+    if id.len() > 96 || snapshot.is_match(&id) || classify_service_tier_hint(&id) == Some(false) {
+        return None;
+    }
+    if let Some(known) = exact_rule(catalog.rules.iter(), &id).or_else(|| {
+        catalog
+            .rules
+            .iter()
+            .find(|r| r.display_name.eq_ignore_ascii_case(&normalized))
+    }) {
+        if known.vendor.eq_ignore_ascii_case(vendor) {
+            return Some((known.id.clone(), known.display_name.clone(), true));
+        }
+        // A user-added override for an uncataloged model defaults to vendor "Custom";
+        // never let that hide official discovery for the model's actual vendor.
+        if !(known.is_override() && known.vendor.eq_ignore_ascii_case("Custom")) {
+            return None;
+        }
+    }
+    if is_excluded_discovered_model_id(&id) {
+        return None;
+    }
+    let captures = model.captures(&id)?;
+    let source = match vendor.to_ascii_lowercase().as_str() {
+        "openai" => "openai",
+        "google" => "google",
+        "anthropic" => "anthropic",
+        _ => return None,
+    };
+    captures.name(source)?;
+    Some((id, normalized, false))
+}
+
+#[derive(Default)]
+struct OfficialRows {
+    /// Equal-priority conflicting prices are ambiguous. Do not select one by page order.
+    /// Value tuple: `(explicit_standard, Option<(rate, has_explicit_cache_write)>)`.
+    by_id: BTreeMap<String, (bool, Option<(ParsedOfficialModelRate, bool)>)>,
+}
+
+impl OfficialRows {
+    fn add(&mut self, rate: ParsedOfficialModelRate, explicit_standard: bool, has_write: bool) {
+        use std::collections::btree_map::Entry;
+        match self.by_id.entry(rate.model_id.clone()) {
+            Entry::Vacant(v) => {
+                v.insert((explicit_standard, Some((rate, has_write))));
+            }
+            Entry::Occupied(mut entry) => {
+                let (explicit, previous) = entry.get_mut();
+                if !*explicit && explicit_standard {
+                    *explicit = true;
+                    *previous = Some((rate, has_write));
+                } else if *explicit == explicit_standard {
+                    if let Some((prev, prev_has_write)) = previous {
+                        let a = &prev.rates;
+                        let b = &rate.rates;
+                        let core_match = rates_close(a.input_per_m, b.input_per_m)
+                            && rates_close(a.output_per_m, b.output_per_m)
+                            && rates_close(a.cache_read_per_m, b.cache_read_per_m);
+                        if !core_match {
+                            *previous = None;
+                            return;
+                        }
+                        if *prev_has_write == has_write {
+                            if !rates_close(a.cache_write_per_m, b.cache_write_per_m) {
+                                *previous = None;
+                                return;
+                            }
+                        } else if has_write {
+                            // Prefer an explicit official write rate over a 1.25x estimate
+                            // when the same page lists both (e.g. DOM table + Astro props).
+                            prev.rates.cache_write_per_m = b.cache_write_per_m;
+                            *prev_has_write = true;
+                        }
+                        if prev.display_name == prev.model_id && rate.display_name != rate.model_id
+                        {
+                            prev.display_name = rate.display_name;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+enum TableHeader {
+    #[default]
+    None,
+    Columns(Vec<String>),
+    Unknown,
+}
+
+#[derive(Default)]
+struct OfficialTable {
+    header: TableHeader,
+    tier: Option<bool>,
+}
+
+struct ParsedTableRow {
+    label: String,
+    rates: PricingRateTuple,
+    explicit: bool,
+    has_read: bool,
+    has_write: bool,
+}
+
+impl OfficialTable {
+    fn row(
+        &mut self,
+        cells: &[String],
+        section: Option<bool>,
+        is_header_row: bool,
+    ) -> Option<ParsedTableRow> {
+        if cells.len() < 3 {
+            if is_header_row && !cells.is_empty() {
+                if let Some(hint) = classify_service_tier_hint(&cells.join(" ")) {
+                    if !hint {
+                        self.tier = Some(false);
+                    } else if self.tier != Some(false) {
+                        self.tier = Some(true);
+                    }
+                }
+            }
+            return None;
+        }
+        if !cells.iter().any(|c| c.contains('$')) {
+            if matches!(
+                official_label(&cells[0]).to_ascii_lowercase().as_str(),
+                "model" | "model name" | "model id" | "name"
+            ) {
+                self.header = TableHeader::Columns(
+                    cells
+                        .iter()
+                        .map(|c| official_label(c).to_ascii_lowercase())
+                        .collect(),
+                );
+            } else if is_header_row || matches!(self.header, TableHeader::None) {
+                // Unknown layouts (e.g. modality- or category-specific) are not token rates.
+                // Do not clobber an already-recognized header when a data row has no "$"
+                // (for example, a Free / N/A / Coming soon model row).
+                self.header = TableHeader::Unknown;
+            }
+            return None;
+        }
+
+        let mut label = official_label(&cells[0]).trim();
+        let mut tier = classify_service_tier_hint(label);
+        if tier == Some(false) || self.tier == Some(false) || section == Some(false) {
+            return None;
+        }
+        if tier == Some(true) {
+            let end = label.to_ascii_lowercase().rfind("standard")?;
+            if !label[end + 8..].trim_matches([' ', ')', ']']).is_empty() {
+                return None;
+            }
+            label = official_label(label[..end].trim_end_matches([' ', '-', '–', '—', ':', '(', '[']))
+                .trim();
+        }
+
+        let (mut input, mut read, mut write, mut output) = (None, None, None, None);
+        let fallback: &[&str] = match cells.len() {
+            3 => &["model", "input", "output"],
+            4 => &["model", "input", "cached input", "output"],
+            5 => &["model", "input", "cached input", "cache write", "output"],
+            _ => &[],
+        };
+        let columns: Option<&[String]> = match &self.header {
+            TableHeader::None => None,
+            TableHeader::Columns(cols) => Some(cols.as_slice()),
+            TableHeader::Unknown => return None,
+        };
+        let expected_len = columns.map_or(fallback.len(), |cols| cols.len());
+        if expected_len != cells.len() {
+            return None;
+        }
+        for (i, cell) in cells.iter().enumerate().skip(1) {
+            let column = columns.map_or_else(|| fallback[i], |cols| cols[i].as_str());
+            let mut is_write_col = false;
+            let slot = match column {
+                "input" | "input tokens" | "base input" | "base input tokens" => &mut input,
+                "output" | "output tokens" => &mut output,
+                "cached input"
+                | "cached input tokens"
+                | "cache read"
+                | "cache reads"
+                | "cache hits"
+                | "hits and refreshes"
+                | "cache hits and refreshes"
+                | "hits & refreshes"
+                | "cache hits & refreshes" => &mut read,
+                "cache write"
+                | "cache writes"
+                | "30m write"
+                | "30m writes"
+                | "5m write"
+                | "5m writes"
+                | "5m cache write"
+                | "5m cache writes" => {
+                    is_write_col = true;
+                    &mut write
+                }
+                // The catalog has one write rate. Use the short TTL, not the 12h/1h surcharge.
+                "12h write" | "12h writes" | "1h write" | "1h writes" | "1h cache write"
+                | "1h cache writes" => continue,
+                "service tier" | "tier" | "mode" | "speed" => {
+                    if !cell.eq_ignore_ascii_case("standard") {
+                        return None;
+                    }
+                    tier = Some(true);
+                    continue;
+                }
+                _ => return None,
+            };
+            if is_write_col && is_missing_rate_placeholder(cell) {
+                continue;
+            }
+            if slot.replace(official_usd(cell)?).is_some() {
+                return None;
+            }
+        }
+        let (input, output) = (input?, output?);
+        if input <= 0.0 || output < input || read.is_some_and(|v| v > input) {
+            return None;
+        }
+        let cache_write = write.unwrap_or(input * 1.25);
+        if !is_valid_rate(cache_write) {
+            return None;
+        }
+        let rates = PricingRateTuple {
+            input_per_m: input,
+            cache_read_per_m: read.unwrap_or(input * 0.1),
+            cache_write_per_m: cache_write,
+            output_per_m: output,
+        };
+        let explicit = tier.or(self.tier).or(section) == Some(true);
+        // Preserve the historical two-price fallback only for already known models.
+        Some(ParsedTableRow {
+            label: label.to_owned(),
+            rates,
+            explicit,
+            has_read: read.is_some(),
+            has_write: write.is_some(),
+        })
+    }
+}
+
+fn decode_html_attr(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// OpenAI renders only a few text rows in the HTML. The same component's
+/// serialized Standard rows include the rest. Its column order differs from the DOM.
+fn openai_standard_rows(body: &str) -> Vec<Vec<String>> {
+    static ISLAND: OnceLock<Regex> = OnceLock::new();
+    static COMPONENT: OnceLock<Regex> = OnceLock::new();
+    static PROPS: OnceLock<Regex> = OnceLock::new();
+    let island = ISLAND.get_or_init(|| Regex::new(r"(?is)<astro-island\b([^>]*)>").unwrap());
+    let component = COMPONENT.get_or_init(|| {
+        Regex::new(r#"(?i)\bcomponent-export\s*=\s*(?:"TextTokenPricingTables"|'TextTokenPricingTables')"#)
+            .unwrap()
+    });
+    let props_re = PROPS.get_or_init(|| {
+        Regex::new(r#"(?is)\bprops\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
+    });
+    let mut rows = Vec::new();
+    for capture in island.captures_iter(body) {
+        let attrs = &capture[1];
+        if !component.is_match(attrs) {
+            continue;
+        }
+        let Some(props_cap) = props_re.captures(attrs) else {
+            continue;
+        };
+        let raw_props = props_cap
+            .get(1)
+            .or_else(|| props_cap.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or_default();
+        let props = decode_html_attr(raw_props);
+        let Ok(data) = serde_json::from_str::<serde_json::Value>(&props) else {
+            continue;
+        };
+        if data["tier"][1] != "standard" {
+            continue;
+        }
+        let Some(values) = data["rows"][1].as_array() else {
+            continue;
+        };
+        for value in values {
+            let Some(row) = value[1].as_array() else {
+                continue;
+            };
+            if !matches!(row.len(), 4 | 5) || row.iter().any(|c| c[0] != 0) {
+                continue;
+            }
+            // Deprecated or otherwise annotated labels are objects, not new model IDs.
+            let Some(label) = row[0][1].as_str() else {
+                continue;
+            };
+            if row.len() == 4 {
+                let (Some(inp), Some(cr), Some(out)) =
+                    (row[1][1].as_f64(), row[2][1].as_f64(), row[3][1].as_f64())
+                else {
+                    continue;
+                };
+                rows.push(vec![
+                    label.to_owned(),
+                    format!("${inp}"),
+                    format!("${cr}"),
+                    format!("${out}"),
+                ]);
+            } else {
+                let (Some(inp), Some(cr), Some(out)) =
+                    (row[1][1].as_f64(), row[2][1].as_f64(), row[4][1].as_f64())
+                else {
+                    continue;
+                };
+                if let Some(cw) = row[3][1].as_f64() {
+                    rows.push(vec![
+                        label.to_owned(),
+                        format!("${inp}"),
+                        format!("${cr}"),
+                        format!("${cw}"),
+                        format!("${out}"),
+                    ]);
+                } else if row[3][1].is_null()
+                    || row[3][1]
+                        .as_str()
+                        .is_some_and(is_missing_rate_placeholder)
+                {
+                    rows.push(vec![
+                        label.to_owned(),
+                        format!("${inp}"),
+                        format!("${cr}"),
+                        format!("${out}"),
+                    ]);
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn google_preferred_label(title: &str, id: &str) -> String {
+    let cleaned = title.trim().trim_start_matches('#').trim();
+    if !cleaned.is_empty() {
+        let (title_id, display) = canonical_hyphenated_label(cleaned);
+        if title_id == normalize_model_id(id) {
+            return display;
+        }
+    }
+    id.trim().to_owned()
+}
+
+fn is_google_paid_column(header: &str) -> bool {
+    let lower = header.to_ascii_lowercase();
+    lower.contains("paid tier") && (lower.contains("1m") || lower.contains("million"))
+}
+
+fn extract_google_vertical_prices(
+    rows: impl IntoIterator<Item = Vec<String>>,
+    label: &str,
+) -> Option<Vec<String>> {
+    let mut iter = rows.into_iter();
+    let header = iter.next()?;
+    let paid_col = header
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, col)| is_google_paid_column(col))
+        .map(|(idx, _)| idx)?;
+    let (mut input, mut cache_read, mut output) = (None, None, None);
+    for cols in iter {
+        let Some(row_label) = cols.first().map(|s| s.trim()) else {
+            continue;
+        };
+        let slot = match row_label {
+            "Input price" => &mut input,
+            "Context caching price" => &mut cache_read,
+            "Output price" | "Output price (including thinking tokens)" => &mut output,
+            _ => continue,
+        };
+        let Some(paid_cell) = cols.get(paid_col) else {
+            continue;
+        };
+        // A second currency amount in the Paid Tier cell means a context/modality split or storage fee.
+        if paid_cell.matches('$').count() != 1 {
+            continue;
+        }
+        *slot = Some(clean_cell_text(paid_cell));
+    }
+    Some(vec![label.to_owned(), input?, cache_read?, output?])
+}
+
+/// Google publishes a vertical Markdoc price table under each model heading.
+/// Only the unambiguous paid Standard column with a single price per token kind fits.
+fn google_standard_rows(body: &str) -> Vec<(Vec<String>, Option<bool>)> {
+    let normalized_body;
+    let body = if body.contains('\r') {
+        normalized_body = body.replace("\r\n", "\n");
+        &normalized_body
+    } else {
+        body
+    };
+    let mut rows = Vec::new();
+    for section in body.split("\n## ") {
+        let Some((heading, section)) = section.split_once('\n') else {
+            continue;
+        };
+        let Some((raw_title, id_tail)) = heading.split_once("{% id=\"") else {
+            continue;
+        };
+        let Some((id, _)) = id_tail.split_once('"') else {
+            continue;
+        };
+        let Some((_, tab)) = section.split_once(r#"{% tab title="Standard" %}"#) else {
+            continue;
+        };
+        let tab = tab.split("{% /tab %}").next().unwrap_or_default();
+        let label = google_preferred_label(raw_title, id);
+        for table_chunk in tab.split("{% /table %}") {
+            let Some((_, table)) = table_chunk.split_once("{% table %}") else {
+                continue;
+            };
+            let parsed_rows: Vec<Vec<String>> = table
+                .split("---")
+                .filter_map(|block| {
+                    let mut cols: Vec<String> = Vec::new();
+                    for line in block.lines() {
+                        let trimmed = line.trim();
+                        if let Some(item) = trimmed.strip_prefix("* ") {
+                            cols.push(item.trim().to_owned());
+                        } else if !trimmed.is_empty() {
+                            if let Some(last) = cols.last_mut() {
+                                last.push(' ');
+                                last.push_str(trimmed);
+                            }
+                        }
+                    }
+                    (!cols.is_empty()).then_some(cols)
+                })
+                .collect();
+            if let Some(cells) = extract_google_vertical_prices(parsed_rows, &label) {
+                rows.push((cells, Some(true)));
+                break;
+            }
+        }
+    }
+    rows
+}
+
+/// Google's rendered HTML pricing page turns each model section's Markdoc table into
+/// a vertical Feature / Free Tier / Paid Tier HTML table under `<h2 id="...">`.
+fn google_html_standard_rows(body: &str) -> Vec<(Vec<String>, Option<bool>)> {
+    static HEADING: OnceLock<Regex> = OnceLock::new();
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    static TR: OnceLock<Regex> = OnceLock::new();
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    let heading_re = HEADING.get_or_init(|| {
+        Regex::new(r#"(?is)<h([23])\b[^>]*\bid\s*=\s*["']([^"']+)["'][^>]*>(.*?)</h[23]\s*>"#)
+            .unwrap()
+    });
+    let token_re = TOKEN.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?is)<(?:section|div|devsite-selector)\b[^>]*\b(?:data-tab|data-label|data-value)\s*=\s*["']([^"']+)["'][^>]*>"#,
+            r"|<h([3-6])\b[^>]*>(.*?)</h[3-6]\s*>",
+            r"|<table\b[^>]*>(.*?)</table\s*>",
+        ))
+        .unwrap()
+    });
+    let tr_re = TR.get_or_init(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr\s*>").unwrap());
+    let cell_re = CELL.get_or_init(|| Regex::new(r"(?is)<t[dh]\b[^>]*>(.*?)</t[dh]>").unwrap());
+    let tag_re = TAG.get_or_init(|| Regex::new(r"(?is)<[^>]+>").unwrap());
+    let clean = |s: &str| clean_cell_text(tag_re.replace_all(s, " ").as_ref());
+
+    let headings: Vec<_> = heading_re.captures_iter(body).collect();
+    let mut rows = Vec::new();
+    for (idx, cap) in headings.iter().enumerate() {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let section_start = full.end();
+        let section_end = headings
+            .get(idx + 1)
+            .and_then(|next| next.get(0))
+            .map_or(body.len(), |m| m.start());
+        let section = &body[section_start..section_end];
+        let id = cap[2].trim();
+        let title = clean(&cap[3]);
+        let label = google_preferred_label(&title, id);
+
+        let mut tab_tier: Option<bool> = None;
+        let mut sub_tier: Option<bool> = None;
+        for tok in token_re.captures_iter(section) {
+            if let Some(tab) = tok.get(1) {
+                tab_tier = classify_service_tier_hint(tab.as_str());
+                sub_tier = None;
+            } else if let Some(inner) = tok.get(3) {
+                sub_tier = classify_service_tier_hint(&clean(inner.as_str()));
+            } else if let Some(table_inner) = tok.get(4) {
+                let effective_tier = combine_tiers(tab_tier, sub_tier);
+                if effective_tier == Some(false) {
+                    continue;
+                }
+                let table_rows: Vec<Vec<String>> = tr_re
+                    .captures_iter(table_inner.as_str())
+                    .map(|tr| {
+                        cell_re
+                            .captures_iter(&tr[1])
+                            .map(|c| clean(&c[1]))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|r| r.len() >= 2)
+                    .collect();
+                if let Some(cells) = extract_google_vertical_prices(table_rows, &label) {
+                    rows.push((cells, effective_tier));
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn extract_html_model_cell(raw_cell: &str, vendor: &str, clean: impl Fn(&str) -> String) -> String {
+    static CLAUDE_LINK: OnceLock<Regex> = OnceLock::new();
+    static CODE_SPAN: OnceLock<Regex> = OnceLock::new();
+    let claude_link = CLAUDE_LINK.get_or_init(|| {
+        Regex::new(
+            r#"(?is)<a\b[^>]*href=["'](?:https?://[^"']+)?/(?:[a-z]{2}/)?docs/[^"']*/models/[^"']+["'][^>]*>(.*?)</a>"#,
+        )
+        .unwrap()
+    });
+    let code_span = CODE_SPAN.get_or_init(|| Regex::new(r"(?is)<code\b[^>]*>(.*?)</code>").unwrap());
+
+    // Featured Claude rows put marketing copy immediately after the model link.
+    if vendor.eq_ignore_ascii_case("Anthropic") {
+        if let Some(link) = claude_link.captures(raw_cell) {
+            return clean(&link[1]);
+        }
+    }
+    let mut codes = code_span.captures_iter(raw_cell);
+    if let (Some(first_code), None) = (codes.next(), codes.next()) {
+        let code_text = clean(&first_code[1]);
+        let without_code = code_span.replace(raw_cell, " ");
+        let rest = clean(without_code.as_ref());
+        if !code_text.is_empty()
+            && !rest.is_empty()
+            && rest
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .all(|t| is_ui_status_badge_token(&t.to_ascii_lowercase()))
+        {
+            return code_text;
+        }
+    }
+    clean(raw_cell)
+}
+
+/// Extract only Standard text-token prices. Do not mutate the catalog or persist
+/// discoveries: new IDs use the same preview, confirmation and version check as edits.
 pub fn parse_official_pricing_document(
     vendor: &str,
     source_url: &str,
     body: &str,
     current_catalog: &PricingCatalog,
 ) -> Vec<ParsedOfficialModelRate> {
-    static HTML_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
-    static TD_RE: OnceLock<Regex> = OnceLock::new();
-    static TAG_RE: OnceLock<Regex> = OnceLock::new();
-    static DOLLAR_RE: OnceLock<Regex> = OnceLock::new();
-
-    let html_block_re = HTML_BLOCK_RE.get_or_init(|| {
-        Regex::new(r"(?is)<(h[1-6]|caption|tr)[^>]*>(.*?)</(?:h[1-6]|caption|tr)>|</table\s*>")
-            .unwrap()
+    static BLOCK: OnceLock<Regex> = OnceLock::new();
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    static PANE_VALUE: OnceLock<Regex> = OnceLock::new();
+    let block = BLOCK.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?is)<h([1-6])\b[^>]*>(.*?)</h[1-6]\s*>",
+            r"|<caption\b[^>]*>(.*?)</caption\s*>",
+            r"|<tr\b[^>]*>(.*?)</tr\s*>",
+            r"|</table\s*>",
+            r"|<div\b[^>]*>",
+            r"|</div\s*>",
+        ))
+        .unwrap()
     });
-    let td_re = TD_RE.get_or_init(|| Regex::new(r"(?is)<t[dh][^>]*>(.*?)</t[dh]>").unwrap());
-    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?is)<[^>]+>").unwrap());
-    let dollar_re = DOLLAR_RE.get_or_init(|| Regex::new(r"\$\s*(\d+(?:\.\d+)?)").unwrap());
+    let cell = CELL.get_or_init(|| Regex::new(r"(?is)<(t[dh])\b[^>]*>(.*?)</t[dh]>").unwrap());
+    let tag = TAG.get_or_init(|| Regex::new(r"(?is)<[^>]+>").unwrap());
+    let pane_value = PANE_VALUE
+        .get_or_init(|| Regex::new(r#"(?i)\bdata-value\s*=\s*["']([^"']+)["']"#).unwrap());
 
-    // `(cells, section_allows_standard)`
-    let mut row_entries: Vec<(Vec<String>, bool)> = Vec::new();
-    let mut html_stack: Vec<(u8, Option<bool>)> = Vec::new();
-    let mut html_table_standard = true;
-    for caps in html_block_re.captures_iter(body) {
-        let Some(tag_m) = caps.get(1) else {
-            // Closing `</table>` pops table-local `<caption>` (level 7) and resets header hint
-            while html_stack.last().is_some_and(|(l, _)| *l >= 7) {
-                html_stack.pop();
+    let mut found = OfficialRows::default();
+    let mut collect =
+        |table: &mut OfficialTable, cells: &[String], section: Option<bool>, is_header_row: bool| {
+            let Some(parsed_row) = table.row(cells, section, is_header_row) else {
+                return;
+            };
+            let Some((model_id, display_name, known)) =
+                official_model(current_catalog, vendor, &parsed_row.label)
+            else {
+                return;
+            };
+            if !known && !parsed_row.has_read {
+                return;
             }
-            html_table_standard = true;
-            continue;
+            found.add(
+                ParsedOfficialModelRate {
+                    model_id,
+                    display_name,
+                    vendor: vendor.to_owned(),
+                    rates: parsed_row.rates,
+                    source_url: source_url.to_owned(),
+                },
+                parsed_row.explicit,
+                parsed_row.has_write,
+            );
         };
-        let tag = tag_m.as_str().to_ascii_lowercase();
-        let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        if tag == "tr" {
-            let cells: Vec<String> = td_re
-                .captures_iter(inner)
-                .filter_map(|c| c.get(1))
-                .map(|m| clean_cell_text(tag_re.replace_all(m.as_str(), " ").as_ref()))
-                .filter(|s| !s.is_empty())
-                .collect();
-            if cells.len() >= 3 {
-                let has_price = cells.iter().any(|c| dollar_re.is_match(c));
-                if !has_price {
-                    let joined = cells.join(" ");
-                    html_table_standard = classify_service_tier_hint(&joined).unwrap_or(true);
-                } else {
-                    row_entries.push((
-                        cells,
-                        stack_allows_standard(&html_stack) && html_table_standard,
-                    ));
-                }
+    let mut stack = Vec::new();
+    let mut pane_stack: Vec<(usize, Option<bool>)> = Vec::new();
+    let mut div_depth = 0usize;
+    let mut table = OfficialTable::default();
+    let clean = |s: &str| clean_cell_text(tag.replace_all(s, " ").as_ref());
+    for caps in block.captures_iter(body) {
+        if let (Some(level_m), Some(inner_m)) = (caps.get(1), caps.get(2)) {
+            let level = level_m.as_str().as_bytes()[0] - b'0';
+            push_heading_tier(&mut stack, level, classify_service_tier_hint(&clean(inner_m.as_str())));
+            table = OfficialTable::default();
+        } else if let Some(caption_m) = caps.get(3) {
+            let hint = classify_service_tier_hint(&clean(caption_m.as_str()));
+            if table.tier != Some(false) {
+                table.tier = hint.or(table.tier);
             }
+        } else if let Some(tr_m) = caps.get(4) {
+            let raw_cells: Vec<_> = cell.captures_iter(tr_m.as_str()).collect();
+            let is_header_row = !raw_cells.is_empty()
+                && raw_cells
+                    .iter()
+                    .all(|c| c[1].eq_ignore_ascii_case("th"));
+            let cells: Vec<_> = raw_cells
+                .into_iter()
+                .enumerate()
+                .map(|(index, c)| {
+                    if index == 0 && !is_header_row {
+                        extract_html_model_cell(&c[2], vendor, clean)
+                    } else {
+                        clean(&c[2])
+                    }
+                })
+                .collect();
+            let section = combine_tiers(pane_tier(&pane_stack), heading_tier(&stack));
+            collect(&mut table, &cells, section, is_header_row);
         } else {
-            let text = clean_cell_text(tag_re.replace_all(inner, " ").as_ref());
-            if !text.is_empty() {
-                let level = if tag == "caption" {
-                    7
-                } else {
-                    tag.as_bytes()
-                        .get(1)
-                        .and_then(|b| b.checked_sub(b'0'))
-                        .unwrap_or(6)
-                };
-                push_heading_tier(&mut html_stack, level, classify_service_tier_hint(&text));
-                html_table_standard = true;
-            }
-        }
-    }
-
-    let mut md_stack: Vec<(u8, Option<bool>)> = Vec::new();
-    let mut md_table_standard = true;
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count().min(6) as u8;
-            let cleaned = trimmed.trim_start_matches('#').trim();
-            if !cleaned.is_empty() {
-                push_heading_tier(
-                    &mut md_stack,
-                    hashes.max(1),
-                    classify_service_tier_hint(cleaned),
-                );
-                md_table_standard = true;
-            }
-            continue;
-        }
-        if trimmed.starts_with("**") && trimmed.ends_with("**") && !trimmed.contains('|') {
-            let cleaned = trimmed.trim_matches(|c: char| c == '*' || c.is_whitespace());
-            if !cleaned.is_empty() {
-                push_heading_tier(&mut md_stack, 7, classify_service_tier_hint(cleaned));
-                md_table_standard = true;
-            }
-            continue;
-        }
-        if trimmed.starts_with('|') && trimmed.ends_with('|') && !trimmed.contains("---") {
-            let cells: Vec<String> = trimmed
-                .trim_matches('|')
-                .split('|')
-                .map(clean_cell_text)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if cells.len() >= 3 {
-                let has_price = cells.iter().any(|c| dollar_re.is_match(c));
-                if !has_price {
-                    let joined = cells.join(" ");
-                    md_table_standard = classify_service_tier_hint(&joined).unwrap_or(true);
-                } else {
-                    row_entries
-                        .push((cells, stack_allows_standard(&md_stack) && md_table_standard));
-                }
-            }
-        }
-    }
-
-    // Sort longest model ID / display name first so "gpt-5.4-mini" always wins over "gpt-5.4"!
-    let mut known_rows = current_catalog.effective_rows();
-    known_rows.sort_by(|a, b| {
-        let len_a = a.model_id.len().max(a.display_name.len());
-        let len_b = b.model_id.len().max(b.display_name.len());
-        len_b.cmp(&len_a).then_with(|| a.model_id.cmp(&b.model_id))
-    });
-
-    // Maps model_id -> `(rate, explicit_standard)` so an explicit Standard row always wins
-    let mut found: BTreeMap<String, (ParsedOfficialModelRate, bool)> = BTreeMap::new();
-
-    for (cells, section_is_standard) in row_entries {
-        let first = cells[0].to_ascii_lowercase();
-        let matched = known_rows.iter().find(|r| {
-            r.vendor.eq_ignore_ascii_case(vendor)
-                && (contains_model_token(&first, &r.model_id)
-                    || contains_model_token(&first, &r.display_name.to_ascii_lowercase()))
-        });
-        let Some(target) = matched else {
-            continue;
-        };
-
-        // Inspect both the model cell (excluding the model name itself) and any non-price cells
-        // (such as a Service Tier column) for Flex / Batch / Priority / Fast / Ultrafast / Standard.
-        let mut remainder = first
-            .replace(&target.model_id, " ")
-            .replace(&target.display_name.to_ascii_lowercase(), " ");
-        for cell in cells.iter().skip(1) {
-            if !dollar_re.is_match(cell) {
-                remainder.push(' ');
-                remainder.push_str(cell);
-            }
-        }
-        let row_tier_hint = classify_service_tier_hint(&remainder);
-        if row_tier_hint == Some(false) {
-            continue;
-        }
-        let explicit_standard = row_tier_hint == Some(true);
-        if !explicit_standard && !section_is_standard {
-            continue;
-        }
-
-        let mut prices: Vec<f64> = Vec::new();
-        for cell in cells.iter().skip(1) {
-            if let Some(cap) = dollar_re.captures(cell) {
-                if let Ok(val) = cap[1].parse::<f64>() {
-                    if is_valid_rate(val) {
-                        prices.push(val);
+            let matched = &caps[0];
+            if matched.len() >= 7 && matched[..7].eq_ignore_ascii_case("</table") {
+                table = OfficialTable::default();
+            } else if matched.len() >= 4 && matched[..4].eq_ignore_ascii_case("<div") {
+                if !matched.trim_end().ends_with("/>") {
+                    div_depth += 1;
+                    if matched
+                        .to_ascii_lowercase()
+                        .contains("data-content-switcher-pane")
+                    {
+                        let hint = pane_value
+                            .captures(matched)
+                            .and_then(|v| classify_service_tier_hint(&v[1]));
+                        pane_stack.push((div_depth, hint));
                     }
                 }
-            }
-        }
-
-        let tuple = match prices.as_slice() {
-            [inp, out] if *out >= *inp => PricingRateTuple {
-                input_per_m: *inp,
-                cache_read_per_m: (*inp * 0.1).min(*inp),
-                cache_write_per_m: *inp * 1.25,
-                output_per_m: *out,
-            },
-            [inp, cr, out] if *out >= *inp && *cr <= *inp => PricingRateTuple {
-                input_per_m: *inp,
-                cache_read_per_m: *cr,
-                cache_write_per_m: *inp * 1.25,
-                output_per_m: *out,
-            },
-            [inp, cr, cw, out] if *out >= *inp && *cr <= *inp => PricingRateTuple {
-                input_per_m: *inp,
-                cache_read_per_m: *cr,
-                cache_write_per_m: *cw,
-                output_per_m: *out,
-            },
-            _ => continue,
-        };
-
-        let candidate = ParsedOfficialModelRate {
-            model_id: target.model_id.clone(),
-            display_name: target.display_name.clone(),
-            vendor: target.vendor.clone(),
-            rates: tuple,
-            source_url: source_url.to_string(),
-        };
-        match found.get_mut(&target.model_id) {
-            Some((existing, was_explicit)) => {
-                if explicit_standard && !*was_explicit {
-                    *existing = candidate;
-                    *was_explicit = true;
+            } else if matched.len() >= 5 && matched[..5].eq_ignore_ascii_case("</div") {
+                while pane_stack.last().is_some_and(|(d, _)| *d >= div_depth) {
+                    pane_stack.pop();
                 }
-            }
-            None => {
-                found.insert(target.model_id.clone(), (candidate, explicit_standard));
+                div_depth = div_depth.saturating_sub(1);
             }
         }
     }
 
-    found.into_values().map(|(r, _)| r).collect()
+    stack.clear();
+    table = OfficialTable::default();
+    for line in body.lines() {
+        let text = line.trim();
+        if text.starts_with('#') {
+            let level = text.bytes().take_while(|&b| b == b'#').count().min(6) as u8;
+            push_heading_tier(&mut stack, level, classify_service_tier_hint(text));
+            table = OfficialTable::default();
+        } else if text.starts_with("**") && text.ends_with("**") && !text.contains('|') {
+            push_heading_tier(&mut stack, 7, classify_service_tier_hint(text));
+            table = OfficialTable::default();
+        } else if let Some(row) = text.strip_prefix('|').and_then(|s| s.strip_suffix('|')) {
+            if !row.chars().all(|c| matches!(c, ' ' | '-' | ':' | '|')) {
+                let cells: Vec<_> = row.split('|').map(clean_cell_text).collect();
+                collect(&mut table, &cells, heading_tier(&stack), false);
+            }
+        } else {
+            table = OfficialTable::default();
+        }
+    }
+    if vendor.eq_ignore_ascii_case("OpenAI") {
+        for row in openai_standard_rows(body) {
+            collect(&mut OfficialTable::default(), &row, Some(true), false);
+        }
+    } else if vendor.eq_ignore_ascii_case("Google") {
+        for (row, tier) in google_standard_rows(body)
+            .into_iter()
+            .chain(google_html_standard_rows(body))
+        {
+            collect(&mut OfficialTable::default(), &row, tier, false);
+        }
+    }
+    found
+        .by_id
+        .into_values()
+        .filter_map(|(_, entry)| entry.map(|(rate, _)| rate))
+        .collect()
 }
 
 fn clean_cell_text(s: &str) -> String {
     s.replace("&nbsp;", " ")
         .replace("&amp;", "&")
+        .replace("&#36;", "$")
+        .replace("&#8209;", "-")
+        .replace("&#x2011;", "-")
+        .replace("&#X2011;", "-")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", "-")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -1455,43 +2087,72 @@ fn build_dated_pricing_diff(
         };
         if status != "unchanged" {
             has_any_change = true;
-            let match_mode = if rule.is_some_and(|rule| !rule.exact_or_dated) {
+            let match_mode = if let Some(rule) = rule {
+                if rule.exact_or_dated {
+                    "exact_or_dated"
+                } else {
+                    "prefix"
+                }
+            } else if item.vendor.eq_ignore_ascii_case("Google")
+                || item.vendor.eq_ignore_ascii_case("Anthropic")
+            {
                 "prefix"
             } else {
                 "exact_or_dated"
             }
             .to_owned();
             let timeline = rule.map_or(&[][..], |rule| rule.periods.as_slice());
-            let start = select_period(timeline, now_ms)
-                .and_then(|p| p.effective_from_ms)
-                .into_iter()
-                .chain(effective_from)
-                .fold(day_start_ms, i64::max);
             let previous_spec = merged_specs.get_mut(&key);
-            let next_scheduled = timeline
-                .iter()
-                .filter_map(|period| period.effective_from_ms)
-                .chain(
-                    previous_spec
-                        .iter()
-                        .flat_map(|spec| spec.periods.iter())
-                        .filter_map(|p| {
-                            parse_rfc3339_ms(p.effective_from.as_deref()).ok().flatten()
-                        }),
+            let is_brand_new =
+                rule.is_none() && previous_spec.is_none() && effective_from.is_none();
+            let (new_period, start_and_next) = if is_brand_new {
+                (
+                    PricePeriodSpec {
+                        version: format!("{}@fetched-{}", key, today_str),
+                        effective_from: None,
+                        effective_to: effective_to.map(price_date),
+                        input_per_m: item.rates.input_per_m,
+                        cache_read_per_m: item.rates.cache_read_per_m,
+                        cache_write_per_m: item.rates.cache_write_per_m,
+                        output_per_m: item.rates.output_per_m,
+                    },
+                    None,
                 )
-                .filter(|&ms| ms > start)
-                .min();
-            let end = min_opt_i64(next_scheduled, effective_to);
-            let new_period = PricePeriodSpec {
-                version: format!("{}@fetched-{}", key, today_str),
-                effective_from: Some(price_date(start)),
-                effective_to: end.map(price_date),
-                input_per_m: item.rates.input_per_m,
-                cache_read_per_m: item.rates.cache_read_per_m,
-                cache_write_per_m: item.rates.cache_write_per_m,
-                output_per_m: item.rates.output_per_m,
+            } else {
+                let start = select_period(timeline, now_ms)
+                    .and_then(|p| p.effective_from_ms)
+                    .into_iter()
+                    .chain(effective_from)
+                    .fold(day_start_ms, i64::max);
+                let next_scheduled = timeline
+                    .iter()
+                    .filter_map(|period| period.effective_from_ms)
+                    .chain(
+                        previous_spec
+                            .iter()
+                            .flat_map(|spec| spec.periods.iter())
+                            .filter_map(|p| {
+                                parse_rfc3339_ms(p.effective_from.as_deref()).ok().flatten()
+                            }),
+                    )
+                    .filter(|&ms| ms > start)
+                    .min();
+                let end = min_opt_i64(next_scheduled, effective_to);
+                (
+                    PricePeriodSpec {
+                        version: format!("{}@fetched-{}", key, today_str),
+                        effective_from: Some(price_date(start)),
+                        effective_to: end.map(price_date),
+                        input_per_m: item.rates.input_per_m,
+                        cache_read_per_m: item.rates.cache_read_per_m,
+                        cache_write_per_m: item.rates.cache_write_per_m,
+                        output_per_m: item.rates.output_per_m,
+                    },
+                    Some((start, next_scheduled)),
+                )
             };
             if let Some(prev_spec) = previous_spec {
+                let (start, next_scheduled) = start_and_next.expect("existing spec uses dated start");
                 insert_fetched_period(&mut prev_spec.periods, new_period, start, next_scheduled);
             } else {
                 merged_specs.insert(
@@ -1724,12 +2385,21 @@ fn active_feed_rates(text: &str, url: &str, at_ms: i64) -> Result<Vec<DatedRate>
 }
 
 #[cfg(feature = "official-pricing-fetch")]
+fn base_catalog_without_overrides(existing_fetched_path: Option<&Path>) -> Option<PricingCatalog> {
+    let raw = read_fetched_file(existing_fetched_path).ok()?;
+    let file = raw.as_deref().map(parse_fetched).transpose().ok()?;
+    PricingCatalog::from_layers(file, &BTreeMap::new(), &BTreeMap::new()).ok()
+}
+
+#[cfg(feature = "official-pricing-fetch")]
 pub fn preview_official_pricing_update(
     current: &PricingCatalog,
     custom_feed_url: Option<&str>,
     existing_fetched_path: Option<&Path>,
 ) -> PricingDiffReport {
     let now_ms = Utc::now().timestamp_millis();
+    let base_catalog = base_catalog_without_overrides(existing_fetched_path);
+    let parse_catalog = base_catalog.as_ref().unwrap_or(current);
     let client = match reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
         .user_agent("ai-quota-pricing-check/0.1 (read-only public docs)")
@@ -1808,7 +2478,7 @@ pub fn preview_official_pricing_update(
         match client.get(*url).send().and_then(|r| r.error_for_status()) {
             Ok(resp) => match resp.text() {
                 Ok(body) => {
-                    let parsed = parse_official_pricing_document(vendor, url, &body, current);
+                    let parsed = parse_official_pricing_document(vendor, url, &body, parse_catalog);
                     let count = parsed.len();
                     let err = if count == 0 {
                         Some(
