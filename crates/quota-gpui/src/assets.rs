@@ -4,6 +4,7 @@ use gpui::{AssetSource, ImageSource, Resource, Result, SharedString};
 
 pub const ANTIGRAVITY_LOGO_PATH: &str = "logos/antigravity.png";
 pub const CODEX_LOGO_PATH: &str = "logos/codex.png";
+pub const APP_ICON_PATH: &str = "logos/app-icon.png";
 
 pub fn embedded_image(path: &'static str) -> ImageSource {
     ImageSource::Resource(Resource::Embedded(SharedString::from(path)))
@@ -21,6 +22,7 @@ impl AssetSource for EmbeddedAssets {
         let bytes = match path {
             ANTIGRAVITY_LOGO_PATH => Some(Cow::Borrowed(ANTIGRAVITY_PNG)),
             CODEX_LOGO_PATH => Some(Cow::Borrowed(CODEX_PNG)),
+            APP_ICON_PATH => Some(Cow::Borrowed(APP_ICON_PNG)),
             _ => None,
         };
         Ok(bytes)
@@ -31,6 +33,7 @@ impl AssetSource for EmbeddedAssets {
             Ok(vec![
                 SharedString::from(ANTIGRAVITY_LOGO_PATH),
                 SharedString::from(CODEX_LOGO_PATH),
+                SharedString::from(APP_ICON_PATH),
             ])
         } else {
             Ok(Vec::new())

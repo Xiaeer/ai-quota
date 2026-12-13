@@ -6,6 +6,9 @@ mod coordinator;
 mod format;
 mod settings;
 mod state;
+#[cfg(windows)]
+#[path = "../../windows_taskbar.rs"]
+mod taskbar;
 mod theme;
 mod tray;
 mod views;

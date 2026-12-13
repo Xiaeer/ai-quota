@@ -280,7 +280,49 @@ fn parse_overrides(raw: &str) -> Result<OverrideFile> {
     Ok(file)
 }
 
+/// Only the rates exposed by the desktop editors. Other override fields survive edits.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceOverrideEdit {
+    pub input_per_m: f64,
+    pub cache_read_per_m: f64,
+    pub output_per_m: f64,
+}
+
 impl PricingCatalog {
+    pub fn edit_override(
+        &self,
+        overrides: &mut BTreeMap<String, ModelPriceOverride>,
+        model_id: &str,
+        edit: Option<PriceOverrideEdit>,
+    ) -> Result<()> {
+        let key = self.canonical_model_id(model_id);
+        if key.is_empty() {
+            bail!("模型 ID 不能为空");
+        }
+        let mut rates = overrides
+            .iter()
+            .filter(|(model, rates)| {
+                self.canonical_model_id(model) == key && is_valid_override(rates)
+            })
+            .max_by_key(|(model, _)| normalize_model_id(model) == key)
+            .map(|(_, rates)| rates.clone())
+            .unwrap_or_default();
+        if let Some(edit) = edit {
+            rates.input_per_m = edit.input_per_m;
+            rates.cache_read_per_m = edit.cache_read_per_m;
+            rates.output_per_m = edit.output_per_m;
+            if !is_valid_override(&rates) {
+                bail!("模型 {key} 的单价必须是有限的非负数且小于 $1000/1M");
+            }
+        }
+        overrides.retain(|model, _| self.canonical_model_id(model) != key);
+        if edit.is_some() {
+            overrides.insert(key, rates);
+        }
+        Ok(())
+    }
+
     pub fn load_available(
         path: &Path,
         overrides: &BTreeMap<String, ModelPriceOverride>,

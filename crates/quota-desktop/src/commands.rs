@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context};
 use quota_core::config::DesktopConfig;
-use quota_core::pricing::{is_valid_override, normalize_model_id};
+use quota_core::pricing::PriceOverrideEdit;
 use quota_core::providers::antigravity::{
     configure_agy_statusline, default_agy_settings_path, statusline_command,
 };
@@ -92,37 +92,15 @@ pub async fn save_pricing_override(
     model_id: String,
     price_override: PriceOverrideEdit,
 ) -> Result<DashboardViewModel, String> {
-    if normalize_model_id(&model_id).is_empty() {
-        return Err("模型 ID 不能为空".to_string());
-    }
     desktop::edit_config(&app, move |config, pricing| {
-        let key = pricing.canonical_model_id(&model_id);
-        let overrides = &mut config.pricing.overrides;
-        let mut rates = overrides
-            .iter()
-            .filter(|(model, rates)| {
-                pricing.canonical_model_id(model) == key && is_valid_override(rates)
-            })
-            .max_by_key(|(model, _)| normalize_model_id(model) == key)
-            .map(|(_, rates)| rates.clone())
-            .unwrap_or_default();
-        rates.input_per_m = price_override.input_per_m;
-        rates.cache_read_per_m = price_override.cache_read_per_m;
-        rates.output_per_m = price_override.output_per_m;
-        overrides.retain(|model, _| pricing.canonical_model_id(model) != key);
-        overrides.insert(key, rates);
-        Ok(())
+        pricing.edit_override(
+            &mut config.pricing.overrides,
+            &model_id,
+            Some(price_override),
+        )
     })
     .await
     .map_err(|err| err.to_string())
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PriceOverrideEdit {
-    input_per_m: f64,
-    cache_read_per_m: f64,
-    output_per_m: f64,
 }
 
 #[tauri::command]
@@ -131,12 +109,7 @@ pub async fn delete_pricing_override(
     model_id: String,
 ) -> Result<DashboardViewModel, String> {
     desktop::edit_config(&app, move |config, pricing| {
-        let key = pricing.canonical_model_id(&model_id);
-        config
-            .pricing
-            .overrides
-            .retain(|model, _| pricing.canonical_model_id(model) != key);
-        Ok(())
+        pricing.edit_override(&mut config.pricing.overrides, &model_id, None)
     })
     .await
     .map_err(|err| err.to_string())

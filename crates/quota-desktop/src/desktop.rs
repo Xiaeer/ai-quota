@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use quota_core::{AppConfig, DashboardViewModel, WatchHub};
-use serde_json::Value;
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Wry};
@@ -301,7 +300,7 @@ pub async fn edit_config(
         tauri::async_runtime::spawn_blocking(move || hub.config_and_pricing()).await??;
     let mut config = previous.clone();
     edit(&mut config, &pricing)?;
-    validate_config(&config)?;
+    quota_core::config::validate_config(&config)?;
     for (model, rates) in &config.pricing.overrides {
         if previous.pricing.overrides.get(model) != Some(rates)
             && !quota_core::pricing::is_valid_override(rates)
@@ -364,78 +363,7 @@ pub async fn edit_config(
     .context("配置已保存，本地快照刷新失败")
 }
 
-fn validate_config(config: &AppConfig) -> Result<()> {
-    if !config.usd_to_cny.is_finite() || config.usd_to_cny <= 0.0 {
-        return Err(anyhow!("汇率必须为正数"));
-    }
-    if config.web_server.port == 0 {
-        return Err(anyhow!("WebUI 端口必须在 1 至 65535 之间"));
-    }
-    for monthly in [
-        config.antigravity.custom_monthly_usd,
-        config.codex.custom_monthly_usd,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !monthly.is_finite() || monthly < 0.0 {
-            return Err(anyhow!("自定义订阅月费必须是非负数"));
-        }
-    }
-    Ok(())
-}
-
-pub fn merge_config_edit(
-    current: &mut AppConfig,
-    base: &AppConfig,
-    edited: &AppConfig,
-) -> Result<()> {
-    let stored = serde_json::to_value(&*current)?;
-    let base = serde_json::to_value(base)?;
-    let edited = serde_json::to_value(edited)?;
-    let resolved = merge_value(Some(&stored), Some(&base), Some(&edited), "配置")?;
-    *current = serde_json::from_value(resolved.context("配置不能为空")?)?;
-    Ok(())
-}
-
-fn merge_value(
-    current: Option<&Value>,
-    base: Option<&Value>,
-    edited: Option<&Value>,
-    path: &str,
-) -> Result<Option<Value>> {
-    if base == edited {
-        return Ok(current.cloned());
-    }
-    if current == base || current == edited {
-        return Ok(edited.cloned());
-    }
-    if let (Some(Value::Object(stored)), Some(Value::Object(base)), Some(Value::Object(edited))) =
-        (current, base, edited)
-    {
-        let mut result = stored.clone();
-        for key in base
-            .keys()
-            .chain(edited.keys().filter(|key| !base.contains_key(*key)))
-        {
-            match merge_value(
-                stored.get(key),
-                base.get(key),
-                edited.get(key),
-                &format!("{path}.{key}"),
-            )? {
-                Some(value) => {
-                    result.insert(key.clone(), value);
-                }
-                None => {
-                    result.remove(key);
-                }
-            }
-        }
-        return Ok(Some(Value::Object(result)));
-    }
-    Err(anyhow!("{path} 已被其他操作修改，请重新加载设置"))
-}
+pub use quota_core::config::merge_config_edit;
 
 pub fn start(app: &AppHandle) {
     let hub = app.state::<AppState>().hub.clone();

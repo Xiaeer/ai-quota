@@ -9,6 +9,10 @@ pub const POPOVER_WIDTH: f32 = 472.0;
 pub const POPOVER_MIN_HEIGHT: f32 = 220.0;
 pub const POPOVER_DEFAULT_HEIGHT: f32 = 640.0;
 pub const POPOVER_MAX_HEIGHT: f32 = 740.0;
+pub const MAIN_PANEL_DEFAULT_WIDTH: f32 = 1220.0;
+pub const MAIN_PANEL_DEFAULT_HEIGHT: f32 = 820.0;
+pub const MAIN_PANEL_MIN_WIDTH: f32 = 920.0;
+pub const MAIN_PANEL_MIN_HEIGHT: f32 = 640.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenRect {
@@ -229,18 +233,42 @@ fn place_anchored_popover(
     })
 }
 
+pub fn place_main_panel(work_area: ScreenRect, scale: f32) -> ScreenRect {
+    let margin = (24.0 * scale).round() as i32;
+    let avail_w = (work_area.width - margin * 2).max(320);
+    let avail_h = (work_area.height - margin * 2).max(240);
+    let target_w = ((MAIN_PANEL_DEFAULT_WIDTH * scale).round() as i32).min(avail_w);
+    let target_h = ((MAIN_PANEL_DEFAULT_HEIGHT * scale).round() as i32).min(avail_h);
+    let x = work_area.x + (work_area.width - target_w) / 2;
+    let y = work_area.y + (work_area.height - target_h) / 2;
+    ScreenRect {
+        x: x.max(work_area.x),
+        y: y.max(work_area.y),
+        width: target_w,
+        height: target_h,
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, POINT, RECT,
+    };
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+        CreateBitmap, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
+        ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -252,12 +280,14 @@ mod imp {
         QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-        PostMessageW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, GWL_EXSTYLE, GWL_STYLE, HTCAPTION, HWND_TOPMOST, SM_SWAPBUTTON,
-        SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SW_HIDE, SW_SHOW, SW_SHOWNA, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NULL, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        CreateIconIndirect, DefWindowProcW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
+        GetWindowRect, IsIconic, PostMessageW, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HTCAPTION,
+        HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL, SM_SWAPBUTTON, SWP_FRAMECHANGED,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NULL,
+        WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
     };
 
     use super::ScreenRect;
@@ -601,6 +631,207 @@ mod imp {
             .show()
             .map_err(|err| anyhow::anyhow!("系统通知投递失败: {err}"))
     }
+
+    pub fn sync_main_window_theme(hwnd: isize, dark_titlebar: bool) {
+        let dark: i32 = i32::from(dark_titlebar);
+        // SAFETY: passes a valid 4-byte BOOL for DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+ / Win11).
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd as HWND,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&dark as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    pub fn apply_main_window_icon(hwnd: isize, png_bytes: &[u8]) {
+        static APP_HICON: OnceLock<isize> = OnceLock::new();
+        let hicon = *APP_HICON.get_or_init(|| create_hicon_from_png(png_bytes).unwrap_or(0));
+        if hicon == 0 {
+            return;
+        }
+        // SAFETY: hicon is a process-lifetime HICON created by CreateIconIndirect.
+        unsafe {
+            let _ = SendMessageW(hwnd as HWND, WM_SETICON, ICON_SMALL as usize, hicon);
+            let _ = SendMessageW(hwnd as HWND, WM_SETICON, ICON_BIG as usize, hicon);
+        }
+    }
+
+    fn create_hicon_from_png(png_bytes: &[u8]) -> Option<isize> {
+        let img = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+        let resized = if img.width() != 32 || img.height() != 32 {
+            image::imageops::resize(&img, 32, 32, image::imageops::FilterType::Lanczos3)
+        } else {
+            img
+        };
+        let (w, h) = (resized.width() as i32, resized.height() as i32);
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for px in resized.pixels() {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(px[3]);
+        }
+        let mask_stride = ((w + 15) / 16) * 2;
+        let mask = vec![0u8; (mask_stride * h) as usize];
+        // SAFETY: buffers match exact dimensions & bit depth; bitmaps are freed right after CreateIconIndirect.
+        unsafe {
+            let hbm_color = CreateBitmap(w, h, 1, 32, bgra.as_ptr().cast());
+            if hbm_color.is_null() {
+                return None;
+            }
+            let hbm_mask = CreateBitmap(w, h, 1, 1, mask.as_ptr().cast());
+            if hbm_mask.is_null() {
+                DeleteObject(hbm_color);
+                return None;
+            }
+            let info = ICONINFO {
+                fIcon: 1,
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_mask,
+                hbmColor: hbm_color,
+            };
+            let icon = CreateIconIndirect(&info);
+            DeleteObject(hbm_color);
+            DeleteObject(hbm_mask);
+            if icon.is_null() {
+                None
+            } else {
+                Some(icon as isize)
+            }
+        }
+    }
+
+    pub fn set_main_window_rect(hwnd: isize, rect: ScreenRect) {
+        // SAFETY: positions normal top-level window without forcing TOPMOST.
+        unsafe {
+            SetWindowPos(
+                hwnd as HWND,
+                std::ptr::null_mut(),
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn show_main_window(hwnd: isize) {
+        let hwnd = hwnd as HWND;
+        // SAFETY: shows/restores normal top-level window and brings it to foreground.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+            SetActiveWindow(hwnd);
+            SetFocus(hwnd);
+        }
+    }
+
+    pub fn hide_main_window(hwnd: isize) {
+        // SAFETY: hides top-level window.
+        unsafe {
+            ShowWindow(hwnd as HWND, SW_HIDE);
+        }
+    }
+
+    const AUTOSTART_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const AUTOSTART_VALUE_NAME: &str = "AI Quota";
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn is_autostart_enabled() -> anyhow::Result<bool> {
+        let subkey = to_wide_nul(AUTOSTART_SUBKEY);
+        let name = to_wide_nul(AUTOSTART_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: opens HKCU Run key read-only and queries whether our value exists.
+        unsafe {
+            let status = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey);
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(false);
+            }
+            if status != ERROR_SUCCESS {
+                anyhow::bail!("读取开机自启注册表失败 (code={status})");
+            }
+            let mut value_type: u32 = 0;
+            let mut size: u32 = 0;
+            let q = RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut value_type,
+                std::ptr::null_mut(),
+                &mut size,
+            );
+            RegCloseKey(hkey);
+            if q == ERROR_FILE_NOT_FOUND {
+                Ok(false)
+            } else if q == ERROR_SUCCESS {
+                Ok(size > 2)
+            } else {
+                anyhow::bail!("查询开机自启键值失败 (code={q})")
+            }
+        }
+    }
+
+    pub fn set_autostart_enabled(enabled: bool) -> anyhow::Result<()> {
+        let subkey = to_wide_nul(AUTOSTART_SUBKEY);
+        let name = to_wide_nul(AUTOSTART_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: opens HKCU Run key for writing and sets/deletes our quoted executable path.
+        unsafe {
+            let status = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            );
+            if status != ERROR_SUCCESS {
+                anyhow::bail!("打开开机自启注册表失败 (code={status})");
+            }
+            let res = if enabled {
+                let exe = std::env::current_exe()
+                    .map_err(|err| anyhow::anyhow!("获取程序路径失败: {err}"))?;
+                let quoted = format!("\"{}\"", exe.display());
+                let data = to_wide_nul(&quoted);
+                let byte_len = (data.len() * std::mem::size_of::<u16>()) as u32;
+                let s = RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    byte_len,
+                );
+                if s == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("写入开机自启注册表失败 (code={s})"))
+                }
+            } else {
+                let s = RegDeleteValueW(hkey, name.as_ptr());
+                if s == ERROR_SUCCESS || s == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("删除开机自启注册表失败 (code={s})"))
+                }
+            };
+            RegCloseKey(hkey);
+            res
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -655,6 +886,17 @@ mod imp {
     }
     pub fn send_alert_toast(_alert: &quota_core::AlertEvent) -> anyhow::Result<()> {
         anyhow::bail!("当前平台不支持 Windows 通知")
+    }
+    pub fn sync_main_window_theme(_hwnd: isize, _dark_titlebar: bool) {}
+    pub fn apply_main_window_icon(_hwnd: isize, _png_bytes: &[u8]) {}
+    pub fn set_main_window_rect(_hwnd: isize, _rect: ScreenRect) {}
+    pub fn show_main_window(_hwnd: isize) {}
+    pub fn hide_main_window(_hwnd: isize) {}
+    pub fn is_autostart_enabled() -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    pub fn set_autostart_enabled(_enabled: bool) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -757,5 +999,32 @@ mod tests {
         let rect_r = place_popover(work, Some(left_pill), Some(left_pill), 1.0, 472.0, 660.0);
         assert_eq!(rect_r.overlap_area(left_pill), 0);
         assert!(rect_r.x >= left_pill.right());
+    }
+
+    #[test]
+    fn main_panel_centers_and_clamps_to_smaller_screens() {
+        let small = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 700,
+        };
+        let rect = place_main_panel(small, 1.0);
+        assert!(rect.width <= small.width - 48);
+        assert!(rect.height <= small.height - 48);
+        assert!(rect.x >= small.x && rect.right() <= small.right());
+        assert!(rect.y >= small.y && rect.bottom() <= small.bottom());
+
+        let wide = ScreenRect {
+            x: 100,
+            y: 50,
+            width: 2560,
+            height: 1400,
+        };
+        let rect_w = place_main_panel(wide, 1.0);
+        assert_eq!(rect_w.width, MAIN_PANEL_DEFAULT_WIDTH as i32);
+        assert_eq!(rect_w.height, MAIN_PANEL_DEFAULT_HEIGHT as i32);
+        assert_eq!(rect_w.x, wide.x + (wide.width - rect_w.width) / 2);
+        assert_eq!(rect_w.y, wide.y + (wide.height - rect_w.height) / 2);
     }
 }

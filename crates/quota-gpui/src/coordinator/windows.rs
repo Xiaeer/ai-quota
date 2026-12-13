@@ -1,9 +1,13 @@
 use super::PopoverAnchorKind;
-use crate::state::QuotaStore;
+use crate::assets::APP_ICON_PNG;
+use crate::state::{HostCommand, QuotaStore};
+use crate::theme::ResolvedTheme;
+use crate::views::panel::MainPanelView;
 use crate::views::pill::PillView;
 use crate::views::popover::PopoverView;
 use crate::win32::{
-    self, ScreenRect, PILL_HEIGHT, PILL_WIDTH_QUOTA, PILL_WIDTH_TPS, POPOVER_DEFAULT_HEIGHT,
+    self, ScreenRect, MAIN_PANEL_DEFAULT_HEIGHT, MAIN_PANEL_DEFAULT_WIDTH, MAIN_PANEL_MIN_HEIGHT,
+    MAIN_PANEL_MIN_WIDTH, PILL_HEIGHT, PILL_WIDTH_QUOTA, PILL_WIDTH_TPS, POPOVER_DEFAULT_HEIGHT,
     POPOVER_WIDTH,
 };
 use gpui::{
@@ -142,6 +146,8 @@ pub(super) fn sync_pill_geometry(
         hovered,
     );
     win32::set_window_rect(hwnd, placed.rect, Some(true), false);
+    #[cfg(windows)]
+    crate::taskbar::sync_pill_order(hwnd as _);
 
     // Phase 3: Sync docked visual state and ensure repaint.
     let _ = cx.update_entity(store, |s, cx| {
@@ -279,4 +285,113 @@ pub(super) fn hide_popover(
         s.popover_focused = false;
         cx.notify();
     });
+}
+
+pub(super) fn open_main_panel_window(
+    cx: &mut AsyncApp,
+    store: Entity<QuotaStore>,
+) -> anyhow::Result<WindowHandle<MainPanelView>> {
+    let tx_close = cx
+        .read_entity(&store, |s, _| s.tx.clone())
+        .map_err(|err| anyhow::anyhow!("读取主面板状态失败: {err}"))?;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(120.0), px(80.0)),
+            size: size(px(MAIN_PANEL_DEFAULT_WIDTH), px(MAIN_PANEL_DEFAULT_HEIGHT)),
+        })),
+        titlebar: Some(TitlebarOptions {
+            title: Some("AI Quota · 主面板".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        focus: false,
+        show: false,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        window_min_size: Some(size(px(MAIN_PANEL_MIN_WIDTH), px(MAIN_PANEL_MIN_HEIGHT))),
+        window_background: WindowBackgroundAppearance::Opaque,
+        ..Default::default()
+    };
+
+    let store_for_view = store.clone();
+    let handle = cx.open_window(options, move |window, cx| {
+        let tx = tx_close.clone();
+        window.on_window_should_close(cx, move |_, _| {
+            let _ = tx.send(HostCommand::HideMainPanel);
+            false
+        });
+        cx.new(|cx| MainPanelView::new(store_for_view.clone(), window, cx))
+    })?;
+
+    // Configure Win32 icon, DWM theme, and centered initial bounds outside AppCell borrows.
+    let theme_pref = cx
+        .read_entity(&store, |s, _| s.config.desktop.theme.clone())
+        .unwrap_or_else(|_| "dark".to_owned());
+    if let Ok(Some((hwnd, scale, dark))) = cx.update_window(handle.into(), |_, window, _| {
+        let dark = ResolvedTheme::resolve(&theme_pref, window.appearance()) == ResolvedTheme::Dark;
+        win32::hwnd_from_window(window).map(|h| (h, window.scale_factor(), dark))
+    }) {
+        win32::apply_main_window_icon(hwnd, APP_ICON_PNG);
+        win32::sync_main_window_theme(hwnd, dark);
+        let (_screen, work) =
+            win32::monitor_bounds_for_window(Some(hwnd), win32::cursor_position());
+        let rect = win32::place_main_panel(work, scale);
+        win32::set_main_window_rect(hwnd, rect);
+    }
+
+    Ok(handle)
+}
+
+pub(super) fn show_main_panel(
+    cx: &mut AsyncApp,
+    handle: &WindowHandle<MainPanelView>,
+    store: &Entity<QuotaStore>,
+) {
+    let theme_pref = cx
+        .read_entity(store, |s, _| s.config.desktop.theme.clone())
+        .unwrap_or_else(|_| "dark".to_owned());
+    if let Ok(Some((hwnd, dark))) = cx.update_window((*handle).into(), |_, window, _| {
+        let dark = ResolvedTheme::resolve(&theme_pref, window.appearance()) == ResolvedTheme::Dark;
+        win32::hwnd_from_window(window).map(|h| (h, dark))
+    }) {
+        win32::sync_main_window_theme(hwnd, dark);
+        win32::show_main_window(hwnd);
+    }
+    let _ = cx.update_entity(store, |s, cx| {
+        s.main_panel_visible = true;
+        cx.notify();
+    });
+    let _ = cx.update_window((*handle).into(), |_, window, _| window.refresh());
+}
+
+pub(super) fn hide_main_panel(
+    cx: &mut AsyncApp,
+    handle: &WindowHandle<MainPanelView>,
+    store: &Entity<QuotaStore>,
+) {
+    if let Some(hwnd) = window_hwnd(cx, (*handle).into()) {
+        win32::hide_main_window(hwnd);
+    }
+    let _ = cx.update_entity(store, |s, cx| {
+        s.main_panel_visible = false;
+        cx.notify();
+    });
+}
+
+pub(super) fn sync_main_panel_theme(
+    cx: &mut AsyncApp,
+    handle: &WindowHandle<MainPanelView>,
+    store: &Entity<QuotaStore>,
+) {
+    let theme_pref = cx
+        .read_entity(store, |s, _| s.config.desktop.theme.clone())
+        .unwrap_or_else(|_| "dark".to_owned());
+    if let Ok(Some((hwnd, dark))) = cx.update_window((*handle).into(), |_, window, _| {
+        let dark = ResolvedTheme::resolve(&theme_pref, window.appearance()) == ResolvedTheme::Dark;
+        win32::hwnd_from_window(window).map(|h| (h, dark))
+    }) {
+        win32::sync_main_window_theme(hwnd, dark);
+    }
 }

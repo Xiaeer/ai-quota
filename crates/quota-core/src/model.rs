@@ -679,7 +679,7 @@ pub struct SessionSummaryView {
     pub cost_cny: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRequestsQuery {
     pub provider: ProviderId,
@@ -687,7 +687,7 @@ pub struct SessionRequestsQuery {
     pub before: Option<SessionRequestCursor>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "String")]
 pub struct SessionRequestCursor {
     pub timestamp_ms: i64,
@@ -709,14 +709,14 @@ impl TryFrom<String> for SessionRequestCursor {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRequestsPage {
     pub items: Vec<SessionRequestView>,
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRequestView {
     pub id: String,

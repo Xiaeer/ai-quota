@@ -728,6 +728,26 @@ impl WatchHub {
         Ok(dashboard)
     }
 
+    /// Resolve aliases and update only pricing while holding the same lock as desktop edits.
+    pub fn edit_pricing_override(
+        &self,
+        model_id: &str,
+        edit: Option<crate::pricing::PriceOverrideEdit>,
+    ) -> Result<crate::config::PricingConfig> {
+        let mut engine = self.lock_engine()?;
+        let mut config = engine.config.clone();
+        engine
+            .pricing
+            .edit_override(&mut config.pricing.overrides, model_id, edit)?;
+        engine.reload_config(config, true)?;
+        Ok(engine.config.pricing.clone())
+    }
+
+    pub fn versioned_pricing(&self) -> Result<(u64, Vec<crate::model::EffectivePricingRow>)> {
+        let engine = self.lock_engine()?;
+        Ok((engine.pricing_revision, engine.pricing.effective_rows()))
+    }
+
     pub fn effective_pricing(&self) -> Result<Vec<crate::model::EffectivePricingRow>> {
         Ok(self.lock_engine()?.pricing.effective_rows())
     }

@@ -9,17 +9,29 @@ if ($env:OS -ne 'Windows_NT') {
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $targetTriple = 'x86_64-pc-windows-msvc'
 $targetDir = Join-Path $repoRoot 'target\public-nsis'
-$configPath = Join-Path $repoRoot 'crates\quota-desktop\tauri.conf.json'
-$tauriConfig = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$nsisDir = Join-Path $targetDir "$targetTriple\release\bundle\nsis"
-$installerName = '{0}_{1}_x64-setup.exe' -f $tauriConfig.productName, $tauriConfig.version
-$installerPath = Join-Path $nsisDir $installerName
+$releaseDir = Join-Path $targetDir "$targetTriple\release"
+$nsisDir = Join-Path $releaseDir 'bundle\nsis'
+$nsisScript = Join-Path $PSScriptRoot 'native-windows.nsi'
 
-if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'ui\node_modules\.bin\tauri.cmd') -PathType Leaf)) {
-    throw 'Install the UI dependencies from the repository root with npm.cmd --prefix ui ci.'
+if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'ui\node_modules\vite\bin\vite.js') -PathType Leaf)) {
+    throw 'Install the WebUI dependencies from the repository root with npm.cmd --prefix ui ci.'
 }
 
-$npx = (Get-Command npx.cmd -CommandType Application | Select-Object -First 1).Source
+$makeNsis = (Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $makeNsis) {
+    # Reuse NSIS from a previous Tauri build if there is no standalone installation.
+    $candidates = @(
+        "$env:ProgramFiles\NSIS\makensis.exe"
+        "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+        Get-ChildItem -Path "$env:LOCALAPPDATA\tauri\NSIS-3.*\makensis.exe" -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | ForEach-Object { $_.FullName }
+    )
+    $makeNsis = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
+if (-not $makeNsis) {
+    throw 'Install NSIS 3 and add makensis.exe to PATH.'
+}
+
 $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (-not $sevenZip) {
@@ -48,7 +60,8 @@ $localPaths = $pathMappings | ForEach-Object { $_.From }
 $inspectInstaller = @'
 const fs = require("node:fs");
 const { spawnSync } = require("node:child_process");
-const [, , sevenZip, installer, ...localPaths] = process.argv;
+const path = require("node:path");
+const [, , sevenZip, installer, releaseDir, ...localPaths] = process.argv;
 const normalizePath = value => value.replace(/[\\/]+/g, "/").toLowerCase();
 const localRoots = localPaths.map(normalizePath);
 const genericProfiles = new Set(["public", "default", "default user", "all users"]);
@@ -83,9 +96,13 @@ function runArchiveCommand(args) {
 const listing = runArchiveCommand(["l", "-slt", "-sccUTF-8", "--", installer]).toString("utf8");
 const contents = listing.split(/\r?\n----------\r?\n/)[1] ?? "";
 const entries = [...contents.matchAll(/^Path = (.+)\r?$/gm)].map(match => match[1].trimEnd());
-const requiredExecutables = ["ai-quota-desktop.exe", "ai-quota-cli.exe"];
-if (!requiredExecutables.every(file => entries.includes(file))) {
-  throw new Error("The installer must contain the desktop app and CLI.");
+const requiredExecutables = ["ai-quota-gpui.exe", "ai-quota-cli.exe"];
+const payload = entries.filter(entry => !entry.startsWith("$PLUGINSDIR\\"));
+if (payload.length !== requiredExecutables.length || !requiredExecutables.every(file => payload.includes(file))) {
+  throw new Error("Unexpected installer payload: " + payload.join(", "));
+}
+if (entries.some(entry => /webview2|ai-quota-desktop/i.test(entry))) {
+  throw new Error("Legacy desktop or WebView2 component in the installer.");
 }
 checkPaths("NSIS installer", fs.readFileSync(installer));
 checkPaths("NSIS entry names", Buffer.from(entries.join("\n")));
@@ -96,8 +113,12 @@ for (const [index, entry] of entries.entries()) {
   if (!bytes.length || (/\.(exe|dll)$/i.test(entry) && bytes.subarray(0, 2).toString() !== "MZ")) {
     throw new Error("Could not inspect " + label + ".");
   }
+  if (requiredExecutables.includes(entry) && !bytes.equals(fs.readFileSync(path.join(releaseDir, entry)))) {
+    throw new Error("Packaged binary differs from the native release build: " + entry);
+  }
   checkPaths(label, bytes);
 }
+console.log("Verified native payload: " + payload.join(", "));
 console.log("Local path check passed for the installer and all " + entries.length + " packaged files.");
 '@
 
@@ -110,17 +131,38 @@ try {
     $lockPath = Join-Path $targetDir 'package-windows.lock'
     $buildLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'Write', 'None')
     $env:CARGO_TARGET_DIR = $targetDir
-    $env:CARGO_ENCODED_RUSTFLAGS = $remapFlags -join [char]31
+    # Both installed executables must run without a separate MSVC redistributable.
+    $env:CARGO_ENCODED_RUSTFLAGS = ($remapFlags + '-Ctarget-feature=+crt-static') -join [char]31
 
-    & $npx --prefix ui tauri build --target $targetTriple --bundles nsis --ci -- --locked
-    if ($LASTEXITCODE -ne 0) {
-        throw "NSIS build failed with exit code $LASTEXITCODE."
+    $metadata = & cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the workspace version.' }
+    $version = ($metadata.packages | Where-Object { $_.name -eq 'quota-gpui' }).version
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid installer version: $version" }
+    $installerPath = Join-Path $nsisDir "AI Quota_${version}_x64-setup.exe"
+
+    $packages = @('-p', 'quota-gpui', '-p', 'quota-cli')
+    $dependencies = & cargo tree --locked --target $targetTriple @packages --edges normal --prefix none
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check native runtime dependencies.' }
+    $legacy = $dependencies -match '^(quota-desktop|tauri|tauri-runtime\S*|wry|webview2\S*) v'
+    if ($legacy) { throw "Unexpected desktop runtime dependencies: $legacy" }
+
+    & cargo build --release --locked --target $targetTriple @packages
+    if ($LASTEXITCODE -ne 0) { throw "Native build failed with exit code $LASTEXITCODE." }
+
+    $app = Get-Item -LiteralPath (Join-Path $releaseDir 'ai-quota-gpui.exe')
+    $cliVersion = & (Join-Path $releaseDir 'ai-quota-cli.exe') --version
+    if ($LASTEXITCODE -ne 0 -or $app.VersionInfo.ProductVersion -ne $version -or $cliVersion -ne "ai-quota-cli $version") {
+        throw "Expected the native app and CLI to both be version $version."
     }
 
+    New-Item -Path $nsisDir -ItemType Directory -Force | Out-Null
+    & $makeNsis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DRELEASE_DIR=$releaseDir" "/DINSTALLER=$installerPath" $nsisScript
+    if ($LASTEXITCODE -ne 0) { throw "NSIS build failed with exit code $LASTEXITCODE." }
+
     $installer = (Get-Item -LiteralPath $installerPath).FullName
-    $inspectInstaller | & $node - $sevenZip $installer @localPaths
+    $inspectInstaller | & $node - $sevenZip $installer $releaseDir @localPaths
     if ($LASTEXITCODE -ne 0) {
-        throw 'Installer path check failed. Rebuild and pass the check before publishing.'
+        throw 'Installer verification failed. Rebuild and pass the check before publishing.'
     }
 
     Write-Output "Checked installer $installer"

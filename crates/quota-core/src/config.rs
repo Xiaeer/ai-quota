@@ -4,8 +4,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::model::CurrencyMode;
 
@@ -497,4 +498,126 @@ pub(crate) fn write_string_atomic_with_retry(
     result.with_context(|| format!("原子替换失败: {}", path.display()))?;
     temp_path.disable_cleanup(true);
     Ok(())
+}
+
+pub fn validate_config(config: &AppConfig) -> Result<()> {
+    if !config.usd_to_cny.is_finite() || config.usd_to_cny <= 0.0 {
+        return Err(anyhow!("汇率必须为正数"));
+    }
+    if config.web_server.port == 0 {
+        return Err(anyhow!("WebUI 端口必须在 1 至 65535 之间"));
+    }
+    for monthly in [
+        config.antigravity.custom_monthly_usd,
+        config.codex.custom_monthly_usd,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !monthly.is_finite() || monthly < 0.0 {
+            return Err(anyhow!("自定义订阅月费必须是非负数"));
+        }
+    }
+    Ok(())
+}
+
+pub fn merge_config_edit(
+    current: &mut AppConfig,
+    base: &AppConfig,
+    edited: &AppConfig,
+) -> Result<()> {
+    let stored = serde_json::to_value(&*current)?;
+    let base = serde_json::to_value(base)?;
+    let edited = serde_json::to_value(edited)?;
+    let resolved = merge_value(Some(&stored), Some(&base), Some(&edited), "配置")?;
+    *current = serde_json::from_value(resolved.context("配置不能为空")?)?;
+    Ok(())
+}
+
+fn merge_value(
+    current: Option<&Value>,
+    base: Option<&Value>,
+    edited: Option<&Value>,
+    path: &str,
+) -> Result<Option<Value>> {
+    if base == edited {
+        return Ok(current.cloned());
+    }
+    if current == base || current == edited {
+        return Ok(edited.cloned());
+    }
+    if let (Some(Value::Object(stored)), Some(Value::Object(base)), Some(Value::Object(edited))) =
+        (current, base, edited)
+    {
+        let mut result = stored.clone();
+        for key in base
+            .keys()
+            .chain(edited.keys().filter(|key| !base.contains_key(*key)))
+        {
+            match merge_value(
+                stored.get(key),
+                base.get(key),
+                edited.get(key),
+                &format!("{path}.{key}"),
+            )? {
+                Some(value) => {
+                    result.insert(key.clone(), value);
+                }
+                None => {
+                    result.remove(key);
+                }
+            }
+        }
+        return Ok(Some(Value::Object(result)));
+    }
+    Err(anyhow!("{path} 已被其他操作修改，请重新加载设置"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_config_checks_fx_port_and_custom_monthly() {
+        let mut cfg = AppConfig::default();
+        assert!(validate_config(&cfg).is_ok());
+
+        cfg.usd_to_cny = 0.0;
+        assert!(validate_config(&cfg).is_err());
+        cfg.usd_to_cny = f64::NAN;
+        assert!(validate_config(&cfg).is_err());
+        cfg.usd_to_cny = 7.25;
+
+        cfg.web_server.port = 0;
+        assert!(validate_config(&cfg).is_err());
+        cfg.web_server.port = 37821;
+
+        cfg.antigravity.custom_monthly_usd = Some(-1.0);
+        assert!(validate_config(&cfg).is_err());
+        cfg.antigravity.custom_monthly_usd = Some(0.0);
+        assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn merge_config_edit_preserves_non_overlapping_changes_and_rejects_conflicts() {
+        let base = AppConfig::default();
+        let mut edited = base.clone();
+        edited.usd_to_cny = 7.1;
+
+        let mut current = base.clone();
+        current.web_server.enabled = true;
+        current
+            .pricing
+            .overrides
+            .insert("custom-m".to_owned(), ModelPriceOverride::default());
+
+        merge_config_edit(&mut current, &base, &edited).unwrap();
+        assert_eq!(current.usd_to_cny, 7.1);
+        assert!(current.web_server.enabled);
+        assert!(current.pricing.overrides.contains_key("custom-m"));
+
+        edited.usd_to_cny = 6.9;
+        assert!(merge_config_edit(&mut current, &base, &edited).is_err());
+        assert_eq!(current.usd_to_cny, 7.1);
+    }
 }

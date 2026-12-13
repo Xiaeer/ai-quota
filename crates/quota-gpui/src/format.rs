@@ -1,6 +1,7 @@
 use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use quota_core::model::{
-    CurrencyMode, ForecastStatus, FreshnessState, QuotaCardView, ServiceTier, ThrottleStatus,
+    AntiNerfStatus, CurrencyMode, ForecastStatus, FreshnessState, QuotaCardView, ServiceTier,
+    ThrottleStatus,
 };
 
 pub fn format_tokens(n: u64, compact: bool) -> String {
@@ -255,6 +256,170 @@ pub fn currency_short_label(mode: CurrencyMode) -> &'static str {
     }
 }
 
+pub fn format_date_time(ts_ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ts_ms)
+        .map(|dt| {
+            let local = dt.with_timezone(&Local);
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                local.year(),
+                local.month(),
+                local.day(),
+                local.hour(),
+                local.minute(),
+                local.second()
+            )
+        })
+        .unwrap_or_else(|| "—".to_string())
+}
+
+pub fn format_month_day_time(ts_ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ts_ms)
+        .map(|dt| {
+            let local = dt.with_timezone(&Local);
+            format!(
+                "{:02}-{:02} {:02}:{:02}",
+                local.month(),
+                local.day(),
+                local.hour(),
+                local.minute()
+            )
+        })
+        .unwrap_or_else(|| "—".to_string())
+}
+
+pub fn format_month_day_time_sec(ts_ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ts_ms)
+        .map(|dt| {
+            let local = dt.with_timezone(&Local);
+            format!(
+                "{:02}-{:02} {:02}:{:02}:{:02}",
+                local.month(),
+                local.day(),
+                local.hour(),
+                local.minute(),
+                local.second()
+            )
+        })
+        .unwrap_or_else(|| "—".to_string())
+}
+
+pub fn format_cycle_range(start_ms: i64, end_ms: i64) -> String {
+    format!(
+        "{} → {}",
+        format_month_day_time(start_ms),
+        format_month_day_time(end_ms)
+    )
+}
+
+pub fn format_duration_ms(ms: Option<f64>) -> String {
+    let Some(v) = ms.filter(|v| v.is_finite() && *v > 0.0) else {
+        return "—".to_string();
+    };
+    if v >= 60_000.0 {
+        format!("{:.1}m", v / 60_000.0)
+    } else if v >= 1_000.0 {
+        format!("{:.2}s", v / 1_000.0)
+    } else {
+        format!("{}ms", v.round() as u64)
+    }
+}
+
+pub fn format_relative_age(ts_ms: Option<i64>, now_ms: i64) -> String {
+    let Some(ts) = ts_ms else {
+        return "—".to_string();
+    };
+    let delta_secs = ((now_ms - ts) / 1_000).max(0);
+    if delta_secs < 60 {
+        "刚刚".to_string()
+    } else if delta_secs < 3_600 {
+        format!("{} 分钟前", delta_secs / 60)
+    } else if delta_secs < 86_400 {
+        format!("{} 小时前", delta_secs / 3_600)
+    } else {
+        format!("{} 天前", delta_secs / 86_400)
+    }
+}
+
+pub fn format_rate_per_m(rate: f64) -> String {
+    if !rate.is_finite() {
+        return "—".to_string();
+    }
+    if rate == 0.0 {
+        "$0".to_string()
+    } else if rate < 0.01 {
+        format!("${rate:.4}")
+    } else if rate < 1.0 {
+        format!("${rate:.3}")
+    } else {
+        format!("${rate:.2}")
+    }
+}
+
+pub fn format_signed_pp(v: Option<f64>) -> String {
+    let Some(v) = v.filter(|v| v.is_finite()) else {
+        return "—".to_string();
+    };
+    if v > 0.0 {
+        format!("+{v:.1}pp")
+    } else {
+        format!("{v:.1}pp")
+    }
+}
+
+pub fn format_money_compact(usd: f64, fx: f64, mode: CurrencyMode) -> String {
+    if !usd.is_finite() {
+        return "—".to_string();
+    }
+    match mode {
+        CurrencyMode::Cny => format_cny(Some(usd * fx)),
+        CurrencyMode::Usd | CurrencyMode::Both => format_usd(Some(usd)),
+    }
+}
+
+pub fn anti_nerf_label(status: AntiNerfStatus) -> &'static str {
+    match status {
+        AntiNerfStatus::Tightening => "疑似降额",
+        AntiNerfStatus::Generous => "额度宽松",
+        AntiNerfStatus::Normal => "额度正常",
+        AntiNerfStatus::Insufficient => "基线建档中",
+    }
+}
+
+/// Validates that an external URL is strictly HTTPS or local 127.0.0.1 HTTP with no userinfo.
+pub fn validate_external_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!("URL 格式无效"))?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "https" && scheme_lower != "http" {
+        anyhow::bail!("仅允许打开 HTTPS 或本地 127.0.0.1 地址");
+    }
+    if rest.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        anyhow::bail!("URL 格式无效");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        anyhow::bail!("仅允许打开 HTTPS 或本地 127.0.0.1 地址");
+    }
+    let host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        anyhow::bail!("URL 格式无效");
+    }
+    if scheme_lower == "http" && host != "127.0.0.1" {
+        anyhow::bail!("仅允许打开 HTTPS 或本地 127.0.0.1 地址");
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +436,26 @@ mod tests {
         assert_eq!(format_cny(Some(12.34)), "¥12.3");
         assert_eq!(format_countdown(Some(3_661)), "01:01:01");
         assert_eq!(format_duration_short(Some(7_500)), "2h5m");
+        assert_eq!(format_duration_ms(Some(450.0)), "450ms");
+        assert_eq!(format_duration_ms(Some(2_345.0)), "2.35s");
+        assert_eq!(format_duration_ms(Some(90_000.0)), "1.5m");
+        assert_eq!(format_rate_per_m(0.0), "$0");
+        assert_eq!(format_rate_per_m(0.0025), "$0.0025");
+        assert_eq!(format_rate_per_m(0.125), "$0.125");
+        assert_eq!(format_rate_per_m(2.5), "$2.50");
+        assert_eq!(format_signed_pp(Some(3.25)), "+3.2pp");
+        assert_eq!(format_signed_pp(Some(-1.4)), "-1.4pp");
+    }
+
+    #[test]
+    fn external_url_validator_blocks_unsafe_schemes_hosts_and_credentials() {
+        assert!(validate_external_url("https://ai.google.dev/pricing").is_ok());
+        assert!(validate_external_url("http://127.0.0.1:37821").is_ok());
+        assert!(validate_external_url("http://127.0.0.1:37821/path").is_ok());
+        assert!(validate_external_url("http://example.com").is_err());
+        assert!(validate_external_url("http://127.0.0.1.evil.com").is_err());
+        assert!(validate_external_url("https://user:pass@example.com").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/System32").is_err());
     }
 }

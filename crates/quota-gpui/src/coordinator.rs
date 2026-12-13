@@ -2,20 +2,23 @@
 mod tests;
 mod windows;
 
-use gpui::{App, AppContext, AsyncApp, Entity};
+use gpui::{App, AppContext, AsyncApp, Entity, WindowHandle};
 use quota_core::AppConfig;
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::backend::{AppEvent, Backend, WebRequest};
+use crate::backend::{AppEvent, Backend, PanelRpc, WebRequest};
 use crate::state::{HostCommand, Preference, QuotaStore};
 use crate::tray::TrayHost;
+use crate::views::panel::MainPanelView;
 use crate::win32::{self, ScreenRect, POPOVER_DEFAULT_HEIGHT, POPOVER_WIDTH};
 use crate::{log_error, log_info};
 use windows::{
-    hide_popover, open_pill_window, open_popover_window, resize_visible_popover,
-    resolve_popover_anchor, show_popover, sync_pill_geometry, visible_pill_rect, window_hwnd,
-    window_scale,
+    hide_main_panel, hide_popover, open_main_panel_window, open_pill_window, open_popover_window,
+    resize_visible_popover, resolve_popover_anchor, show_main_panel, show_popover,
+    sync_main_panel_theme, sync_pill_geometry, visible_pill_rect, window_hwnd, window_scale,
 };
 
 const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -80,7 +83,7 @@ pub fn run(
     let store: Entity<QuotaStore> =
         cx.new(|_| QuotaStore::new(initial_config.clone(), cmd_tx.clone()));
 
-    let tray = match TrayHost::install(&initial_config, cmd_tx.clone()) {
+    let mut tray = match TrayHost::install(&initial_config, cmd_tx.clone()) {
         Ok(t) => Some(t),
         Err(err) => {
             log_error(&format!("初始化系统托盘失败: {err:#}"));
@@ -99,12 +102,23 @@ pub fn run(
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut quit_requested: Option<Instant> = None;
         let mut hover = HoverState::default();
+        let mut main_panel: Option<WindowHandle<MainPanelView>> = None;
         // Release GPUI borrows before synchronous Win32 resize messages.
         let pill_hwnd = window_hwnd(cx, pill_handle.into());
         let popover_hwnd = window_hwnd(cx, popover_handle.into());
         if let Some(hwnd) = pill_hwnd {
             win32::configure_floating_window(hwnd, true);
         }
+        #[cfg(windows)]
+        let _taskbar_watch = pill_hwnd.and_then(|hwnd| {
+            if let Err(err) = crate::taskbar::watch_foreground(hwnd as _) {
+                log_error(&format!("无法监听前台窗口切换，{err}"));
+                return None;
+            }
+            Some(gpui::Subscription::new(move || {
+                crate::taskbar::stop_watching_foreground(hwnd as _);
+            }))
+        });
         if let Some(hwnd) = popover_hwnd {
             win32::configure_floating_window(hwnd, false);
             win32::apply_rounded_corners(hwnd);
@@ -129,7 +143,65 @@ pub fn run(
         );
         log_info("GPUI windows initialized and placed");
 
-        while let Some(next) = next_event(&mut backend.events, &mut cmd_rx).await {
+        // Full saves must see acknowledged native preferences. Queue conflicting commands
+        // in order, keeping drag, browser, and other UI interactions responsive.
+        let mut deferred = VecDeque::new();
+        let mut saving_full = false;
+        let mut moved_during_save = false;
+        loop {
+            let mut wait_for_preferences = backend.settings.pending
+                || cx
+                    .read_entity(&store, |s, _| s.web_pending > 0)
+                    .unwrap_or(false);
+            let can_resume = !saving_full
+                && !(wait_for_preferences
+                    && matches!(deferred.front(), Some(HostCommand::SaveFullConfig { .. })));
+            let next = if can_resume && !deferred.is_empty() {
+                Next::Command(deferred.pop_front().unwrap())
+            } else {
+                let Some(next) = next_event(&mut backend.events, &mut cmd_rx).await else {
+                    break;
+                };
+                if let Next::Command(
+                    cmd @ (HostCommand::SaveFullConfig { .. }
+                    | HostCommand::SavePricingOverride { .. }
+                    | HostCommand::DeletePricingOverride { .. }),
+                ) = &next
+                {
+                    let _ = cx.update_entity(&store, |s, cx| {
+                        // Retry once per new submission. Replaying a deferred save must not loop.
+                        if matches!(cmd, HostCommand::SaveFullConfig { .. })
+                            && s.save_error.is_some()
+                            && !saving_full
+                            && !wait_for_preferences
+                        {
+                            backend.settings.save(&s.config);
+                            wait_for_preferences = true;
+                        }
+                        s.config_writes += 1;
+                        s.write_error = None;
+                        cx.notify();
+                    });
+                }
+                if let Next::Command(
+                    cmd @ (HostCommand::ChangePreference(_)
+                    | HostCommand::ToggleWebServer
+                    | HostCommand::SaveFullConfig { .. }),
+                ) = next
+                {
+                    if saving_full
+                        || !deferred.is_empty()
+                        || (wait_for_preferences
+                            && matches!(cmd, HostCommand::SaveFullConfig { .. }))
+                    {
+                        deferred.push_back(cmd);
+                        continue;
+                    }
+                    Next::Command(cmd)
+                } else {
+                    next
+                }
+            };
             match next {
                 Next::Event(AppEvent::Snapshot(snapshot)) => {
                     if let Some(t) = &tray {
@@ -148,6 +220,13 @@ pub fn run(
                             != Some(enabled_count(&snapshot))
                         {
                             s.measured_popover_height = None;
+                        }
+                        let revision = snapshot.dashboard.pricing_revision;
+                        if s.pricing_revision.is_some_and(|loaded| loaded < revision)
+                            && !s.pricing_loading
+                        {
+                            s.pricing_loading = true;
+                            s.send(HostCommand::LoadEffectivePricing);
                         }
                         s.snapshot = Some(snapshot);
                         s.last_error = None;
@@ -169,16 +248,189 @@ pub fn run(
                 }) => {
                     let _ = cx.update_entity(&store, |s, cx| {
                         if !matches!(request, WebRequest::OpenBrowser) {
-                            s.web_pending -= 1;
+                            s.web_pending = s.web_pending.saturating_sub(1);
                         }
                         if matches!(request, WebRequest::Toggle) && error.is_none() {
                             s.config.web_server.enabled = status.running;
+                            s.config_revision = s.config_revision.wrapping_add(1);
                             backend.settings.save(&s.config);
                         }
                         s.web_status = status;
-                        s.last_error = error;
+                        s.web_error = error;
                         if let Some(tray) = &tray {
                             tray.sync_menu(s);
+                        }
+                        cx.notify();
+                    });
+                }
+                Next::Event(AppEvent::FullConfigSaved { result }) => {
+                    saving_full = false;
+                    let saved = cx
+                        .update_entity(&store, |s, cx| {
+                            s.config_writes -= 1;
+                            cx.notify();
+                            let (mut saved, status, warning) = match result {
+                                Ok(saved) => saved,
+                                Err(err) => {
+                                    s.write_failed(err);
+                                    if moved_during_save {
+                                        backend.settings.save(&s.config);
+                                    }
+                                    return false;
+                                }
+                            };
+                            let mut warnings = Vec::new();
+                            if let Some(warning) = warning {
+                                warnings.push(warning);
+                            }
+                            let mut repair = moved_during_save;
+                            saved.desktop.pill_x = s.config.desktop.pill_x;
+                            saved.desktop.pill_y = s.config.desktop.pill_y;
+                            if saved.desktop.autostart != s.config.desktop.autostart
+                                && saved.desktop.autostart != s.autostart_enabled
+                            {
+                                match win32::set_autostart_enabled(saved.desktop.autostart) {
+                                    Ok(()) => s.autostart_enabled = saved.desktop.autostart,
+                                    Err(err) => {
+                                        saved.desktop.autostart = s.autostart_enabled;
+                                        repair = true;
+                                        warnings.push(format!("同步开机自启失败，{err:#}"));
+                                    }
+                                }
+                            }
+                            if saved.desktop.global_hotkey != s.config.desktop.global_hotkey {
+                                let result = tray
+                                    .as_mut()
+                                    .ok_or_else(|| anyhow::anyhow!("托盘不可用"))
+                                    .and_then(|t| t.sync_hotkey(&saved.desktop.global_hotkey));
+                                if let Err(err) = result {
+                                    saved
+                                        .desktop
+                                        .global_hotkey
+                                        .clone_from(&s.config.desktop.global_hotkey);
+                                    repair = true;
+                                    warnings.push(format!("注册热键失败，{err:#}"));
+                                }
+                            }
+                            if saved.currency != s.config.currency {
+                                s.currency_override = None;
+                            }
+                            s.config = *saved;
+                            s.web_status = status;
+                            s.web_error = None;
+                            if repair {
+                                backend.settings.save(&s.config);
+                            }
+                            s.config_revision = s.config_revision.wrapping_add(1);
+                            s.last_full_config_save_id = s.last_full_config_save_id.wrapping_add(1);
+                            if warnings.is_empty() {
+                                s.set_notice("设置已保存并立即生效", false);
+                            } else {
+                                s.set_notice(format!("设置已保存，{}", warnings.join("。")), true);
+                            }
+                            if let Some(tray_host) = &tray {
+                                tray_host.sync_menu(s);
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    moved_during_save = false;
+                    if saved {
+                        sync_pill_geometry(
+                            cx,
+                            &pill_handle,
+                            &store,
+                            hover.pill_hovered,
+                            hover.fullscreen_hidden,
+                        );
+                        if let Some(panel) = &main_panel {
+                            sync_main_panel_theme(cx, panel, &store);
+                        }
+                    }
+                }
+                Next::Event(AppEvent::PricingMutationDone { result }) => {
+                    let _ = cx.update_entity(&store, |s, cx| {
+                        s.config_writes -= 1;
+                        match result {
+                            Ok((pricing, message, warning)) => {
+                                s.config.pricing = pricing;
+                                s.config_revision = s.config_revision.wrapping_add(1);
+                                if let Some(err) = warning {
+                                    s.set_notice(format!("{message}，{err}"), true);
+                                    s.send(HostCommand::LoadEffectivePricing);
+                                } else {
+                                    s.set_notice(format!("{message}，已重新估值"), false);
+                                }
+                            }
+                            Err(err) => s.write_failed(err),
+                        }
+                        cx.notify();
+                    });
+                }
+                Next::Event(AppEvent::EffectivePricingLoaded { rows }) => {
+                    let _ = cx.update_entity(&store, |s, cx| {
+                        s.pricing_loading = false;
+                        match rows {
+                            Ok((revision, list)) => {
+                                if s.snapshot
+                                    .as_ref()
+                                    .is_some_and(|snap| snap.dashboard.pricing_revision > revision)
+                                {
+                                    s.pricing_loading = true;
+                                    s.send(HostCommand::LoadEffectivePricing);
+                                } else if s.pricing_revision.is_none_or(|loaded| revision >= loaded)
+                                {
+                                    s.effective_pricing = list.into();
+                                    s.pricing_revision = Some(revision);
+                                    s.pricing_error = None;
+                                }
+                            }
+                            Err(err) => s.pricing_error = Some(err),
+                        }
+                        cx.notify();
+                    });
+                }
+                Next::Event(AppEvent::SessionRequestsLoaded { request_id, page }) => {
+                    let _ = cx.update_entity(&store, |s, cx| {
+                        if s.accept_session_page(request_id, page) {
+                            cx.notify();
+                        }
+                    });
+                }
+                Next::Event(AppEvent::OfficialPricingPreviewed { report }) => {
+                    let _ = cx.update_entity(&store, |s, cx| {
+                        s.pricing_preview_loading = false;
+                        match report {
+                            Ok(rep) => {
+                                s.pricing_preview = Some(Arc::new(rep));
+                                s.pricing_preview_error = None;
+                            }
+                            Err(err) => {
+                                s.pricing_preview_error = Some(err.clone());
+                                s.set_notice(format!("检查官方价格失败：{err}"), true);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                Next::Event(AppEvent::OfficialPricingApplied { error }) => {
+                    let _ = cx.update_entity(&store, |s, cx| {
+                        s.pricing_applying = false;
+                        if let Some(err) = error {
+                            s.write_failed(format!("应用官方价格失败，{err}"));
+                        } else {
+                            s.pricing_preview = None;
+                            s.set_notice("已应用官方最新价格并立即重新计算等效费用", false);
+                        }
+                        cx.notify();
+                    });
+                }
+                Next::Event(AppEvent::StatuslineSetupDone { result }) => {
+                    let _ = cx.update_entity(&store, |s, cx| {
+                        s.statusline_busy = false;
+                        match result {
+                            Ok(msg) => s.set_notice(msg, false),
+                            Err(err) => s.write_failed(err),
                         }
                         cx.notify();
                     });
@@ -255,14 +507,32 @@ pub fn run(
                     {
                         schedule_hover_close(&rt_bg, &mut hover, &backend.event_tx);
                     }
-                    let should_tick = cx
+                    let (pill, popover, panel) = cx
                         .read_entity(&store, |s, _| {
-                            s.popover_visible
-                                || (s.config.desktop.show_pill && !hover.fullscreen_hidden)
+                            (
+                                s.config.desktop.show_pill && !hover.fullscreen_hidden,
+                                s.popover_visible,
+                                s.main_panel_visible,
+                            )
                         })
-                        .unwrap_or(false);
-                    if should_tick {
-                        let _ = cx.update_entity(&store, |_, cx| cx.notify());
+                        .unwrap_or_default();
+                    if pill {
+                        // Auto-hide and Explorer restarts can change Z order without a focus change.
+                        #[cfg(windows)]
+                        if let Some(hwnd) = pill_hwnd {
+                            crate::taskbar::restore_order(hwnd as _);
+                        }
+                        let _ = pill_handle.update(cx, |_, _, cx| cx.notify());
+                    }
+                    if popover {
+                        let _ = popover_handle.update(cx, |_, _, cx| cx.notify());
+                    }
+                    if panel && let Some(handle) = &main_panel {
+                        let _ = handle.update(cx, |view, _, cx| {
+                            if view.active_tab == crate::views::panel::PanelTab::Overview {
+                                cx.notify();
+                            }
+                        });
                     }
                 }
                 Next::Event(AppEvent::FullscreenChanged(fs_active)) => {
@@ -335,6 +605,53 @@ pub fn run(
                         hover.opened_by_hover = false;
                         hover.popover_hovered = false;
                         hide_popover(cx, &popover_handle, &store);
+                    }
+                    HostCommand::OpenMainPanel => {
+                        hover.cancel_timers();
+                        hover.opened_by_hover = false;
+                        hover.popover_hovered = false;
+                        if cx
+                            .read_entity(&store, |s, _| s.popover_visible)
+                            .unwrap_or(false)
+                        {
+                            hide_popover(cx, &popover_handle, &store);
+                        }
+                        if main_panel.is_none() {
+                            match open_main_panel_window(cx, store.clone()) {
+                                Ok(handle) => {
+                                    main_panel = Some(handle);
+                                }
+                                Err(err) => {
+                                    log_error(&format!("创建原生主面板窗口失败: {err:#}"));
+                                    let _ = cx.update_entity(&store, |s, cx| {
+                                        s.last_error = Some(format!("打开主面板失败: {err:#}"));
+                                        cx.notify();
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(panel) = &main_panel {
+                            show_main_panel(cx, panel, &store);
+                        }
+                        let need_pricing = cx
+                            .update_entity(&store, |s, _| {
+                                if s.pricing_revision.is_none() && !s.pricing_loading {
+                                    s.pricing_loading = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if need_pricing {
+                            let _ = backend.rpc.send(PanelRpc::LoadEffectivePricing);
+                        }
+                    }
+                    HostCommand::HideMainPanel => {
+                        if let Some(panel) = &main_panel {
+                            hide_main_panel(cx, panel, &store);
+                        }
                     }
                     HostCommand::ResizePopover(height) => {
                         let popover_visible = cx
@@ -436,7 +753,11 @@ pub fn run(
                                 s.pill_hovered = initial_hovered;
                                 s.config.desktop.pill_x = Some(rect.x);
                                 s.config.desktop.pill_y = Some(rect.y);
-                                backend.settings.save(&s.config);
+                                if saving_full {
+                                    moved_during_save = true;
+                                } else {
+                                    backend.settings.save(&s.config);
+                                }
                                 cx.notify();
                             });
 
@@ -549,13 +870,32 @@ pub fn run(
                                     desktop.pill_hover_popover = !desktop.pill_hover_popover;
                                     hide_preview = !desktop.pill_hover_popover;
                                 }
+                                Preference::ToggleAutostart => {
+                                    let next = !s.autostart_enabled;
+                                    match win32::set_autostart_enabled(next) {
+                                        Ok(()) => {
+                                            s.autostart_enabled = next;
+                                            desktop.autostart = next;
+                                        }
+                                        Err(err) => {
+                                            s.last_error =
+                                                Some(format!("切换开机自启失败: {err:#}"));
+                                        }
+                                    }
+                                }
                             }
+                            s.config_revision = s.config_revision.wrapping_add(1);
                             backend.settings.save(&s.config);
                             if let Some(tray) = &tray {
                                 tray.sync_menu(s);
                             }
                             cx.notify();
                         });
+                        if matches!(preference, Preference::CycleTheme)
+                            && let Some(panel) = &main_panel
+                        {
+                            sync_main_panel_theme(cx, panel, &store);
+                        }
                         if hide_preview {
                             hover.cancel_timers();
                             if hover.opened_by_hover {
@@ -581,7 +921,7 @@ pub fn run(
                             if backend.web.send(WebRequest::Toggle).is_ok() {
                                 s.web_pending += 1;
                             } else {
-                                s.last_error = Some("WebUI 后台任务已停止".to_owned());
+                                s.web_error = Some("WebUI 后台任务已停止".to_owned());
                             }
                             if let Some(tray) = &tray {
                                 tray.sync_menu(s);
@@ -597,11 +937,130 @@ pub fn run(
                             let _ = backend.web.send(WebRequest::OpenBrowser);
                         }
                     }
+                    HostCommand::OpenExternalUrl(url) => {
+                        let _ = backend.rpc.send(PanelRpc::OpenExternalUrl(url));
+                    }
+                    HostCommand::SaveFullConfig { base, edited } => {
+                        saving_full = true;
+                        // The hub still has the old preferences if the preceding write failed.
+                        let preferences_failed = cx
+                            .read_entity(&store, |s, _| s.save_error.is_some())
+                            .unwrap_or(true);
+                        let error = if preferences_failed {
+                            Some("胶囊或 WebUI 偏好未写入，已保留面板草稿，请重新保存")
+                        } else if backend
+                            .rpc
+                            .send(PanelRpc::SaveFullConfig { base, edited })
+                            .is_err()
+                        {
+                            Some("设置保存任务已停止")
+                        } else {
+                            None
+                        };
+                        if let Some(error) = error {
+                            let _ = backend.event_tx.send(AppEvent::FullConfigSaved {
+                                result: Err(error.into()),
+                            });
+                        }
+                    }
+                    HostCommand::SavePricingOverride {
+                        model_id,
+                        override_price,
+                    } => {
+                        if backend
+                            .rpc
+                            .send(PanelRpc::SavePricingOverride {
+                                model_id,
+                                override_price,
+                            })
+                            .is_err()
+                        {
+                            let _ = backend.event_tx.send(AppEvent::PricingMutationDone {
+                                result: Err("价格保存任务已停止".into()),
+                            });
+                        }
+                    }
+                    HostCommand::DeletePricingOverride { model_id } => {
+                        if backend
+                            .rpc
+                            .send(PanelRpc::DeletePricingOverride { model_id })
+                            .is_err()
+                        {
+                            let _ = backend.event_tx.send(AppEvent::PricingMutationDone {
+                                result: Err("价格删除任务已停止".into()),
+                            });
+                        }
+                    }
+                    HostCommand::LoadEffectivePricing => {
+                        let _ = cx.update_entity(&store, |s, cx| {
+                            s.pricing_loading = true;
+                            cx.notify();
+                        });
+                        let _ = backend.rpc.send(PanelRpc::LoadEffectivePricing);
+                    }
+                    HostCommand::LoadSessionRequests { request_id, query } => {
+                        let _ = backend
+                            .rpc
+                            .send(PanelRpc::LoadSessionRequests { request_id, query });
+                    }
+                    HostCommand::PreviewOfficialPricing => {
+                        let _ = cx.update_entity(&store, |s, cx| {
+                            s.pricing_preview_loading = true;
+                            s.pricing_preview_error = None;
+                            cx.notify();
+                        });
+                        let _ = backend.rpc.send(PanelRpc::PreviewOfficialPricing);
+                    }
+                    HostCommand::ApplyOfficialPricing {
+                        proposed_toml,
+                        file_version,
+                    } => {
+                        let _ = cx.update_entity(&store, |s, cx| {
+                            if s.pricing_applying {
+                                return;
+                            }
+                            if backend
+                                .rpc
+                                .send(PanelRpc::ApplyOfficialPricing {
+                                    proposed_toml,
+                                    file_version,
+                                })
+                                .is_ok()
+                            {
+                                s.pricing_applying = true;
+                                s.write_error = None;
+                            } else {
+                                s.write_failed("官方价格更新任务已停止".into());
+                            }
+                            cx.notify();
+                        });
+                    }
+                    HostCommand::SetupAgyStatusline { uninstall } => {
+                        let _ = cx.update_entity(&store, |s, cx| {
+                            if s.statusline_busy {
+                                return;
+                            }
+                            if backend
+                                .rpc
+                                .send(PanelRpc::SetupAgyStatusline { uninstall })
+                                .is_ok()
+                            {
+                                s.statusline_busy = true;
+                                s.write_error = None;
+                            } else {
+                                s.write_failed("状态栏配置任务已停止".into());
+                            }
+                            cx.notify();
+                        });
+                    }
                     HostCommand::Quit => {
                         if quit_requested.is_none() {
                             quit_requested = Some(Instant::now());
                             let _ = cx.read_entity(&store, |s, _| {
-                                if s.save_error.is_some() && !backend.settings.pending {
+                                if s.save_error.is_some()
+                                    && !backend.settings.pending
+                                    && !saving_full
+                                {
                                     backend.settings.save(&s.config);
                                 }
                             });
@@ -610,14 +1069,17 @@ pub fn run(
                 },
             }
             if let Some(start) = quit_requested {
-                // Keep the GPUI loop responsive until the WebUI worker and the newest
-                // settings write have both replied. The countdown wakes us on timeout.
-                let (web_pending, error) = cx
-                    .read_entity(&store, |s, _| (s.web_pending > 0, s.save_error.clone()))
+                let (pending, error) = cx
+                    .read_entity(&store, |s, _| {
+                        (
+                            s.writes_pending(),
+                            s.save_error.clone().or_else(|| s.write_error.clone()),
+                        )
+                    })
                     .unwrap_or_default();
                 match quit_decision(
                     start.elapsed(),
-                    web_pending || backend.settings.pending,
+                    pending || !deferred.is_empty() || backend.settings.pending,
                     error.as_deref(),
                 ) {
                     QuitDecision::Wait => continue,
@@ -626,6 +1088,11 @@ pub fn run(
                         continue;
                     }
                     _ => {}
+                }
+                if let Some(panel) = &main_panel
+                    && let Some(hwnd) = window_hwnd(cx, (*panel).into())
+                {
+                    win32::hide_main_window(hwnd);
                 }
                 if let Some(hwnd) = popover_hwnd {
                     win32::set_window_visible(hwnd, false, false);

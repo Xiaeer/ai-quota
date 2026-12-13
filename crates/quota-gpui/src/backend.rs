@@ -1,13 +1,24 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use quota_core::config::WebServerConfig;
+use anyhow::{anyhow, Context};
+use global_hotkey::hotkey::HotKey;
+use quota_core::config::{merge_config_edit, validate_config, PricingConfig, WebServerConfig};
+use quota_core::model::{
+    EffectivePricingRow, PricingDiffReport, SessionRequestsPage, SessionRequestsQuery,
+};
+use quota_core::pricing::PriceOverrideEdit;
+use quota_core::providers::antigravity::{
+    configure_agy_statusline, default_agy_settings_path, statusline_command,
+};
 use quota_core::watcher::PublishedSnapshots;
 use quota_core::{AppConfig, WatchHub};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
 use tokio::time::MissedTickBehavior;
 
+use crate::format::validate_external_url;
 use crate::settings::SettingsWriter;
 use crate::web_server::{WebServerManager, WebServerStatus};
 use crate::{log_error, win32};
@@ -22,6 +33,28 @@ pub enum AppEvent {
         status: WebServerStatus,
         request: WebRequest,
         error: Option<String>,
+    },
+    FullConfigSaved {
+        result: Result<(Box<AppConfig>, WebServerStatus, Option<String>), String>,
+    },
+    PricingMutationDone {
+        result: Result<(PricingConfig, String, Option<String>), String>,
+    },
+    EffectivePricingLoaded {
+        rows: Result<(u64, Vec<EffectivePricingRow>), String>,
+    },
+    SessionRequestsLoaded {
+        request_id: u64,
+        page: Result<SessionRequestsPage, String>,
+    },
+    OfficialPricingPreviewed {
+        report: Result<PricingDiffReport, String>,
+    },
+    OfficialPricingApplied {
+        error: Option<String>,
+    },
+    StatuslineSetupDone {
+        result: Result<String, String>,
     },
     RefreshDone(Option<String>),
     Error(String),
@@ -38,11 +71,47 @@ pub enum WebRequest {
     OpenBrowser,
 }
 
+#[derive(Debug)]
+pub enum PanelRpc {
+    SaveFullConfig {
+        base: Box<AppConfig>,
+        edited: Box<AppConfig>,
+    },
+    SavePricingOverride {
+        model_id: String,
+        override_price: PriceOverrideEdit,
+    },
+    DeletePricingOverride {
+        model_id: String,
+    },
+    LoadEffectivePricing,
+    LoadSessionRequests {
+        request_id: u64,
+        query: SessionRequestsQuery,
+    },
+    PreviewOfficialPricing,
+    ApplyOfficialPricing {
+        proposed_toml: String,
+        file_version: String,
+    },
+    SetupAgyStatusline {
+        uninstall: bool,
+    },
+    OpenExternalUrl(String),
+}
+
+// Keep the last committed port with the listener. Opening the browser must not wait for a scan.
+struct WebState {
+    manager: WebServerManager,
+    port: u16,
+}
+
 pub struct Backend {
     pub events: UnboundedReceiver<AppEvent>,
     pub event_tx: UnboundedSender<AppEvent>,
     pub web: UnboundedSender<WebRequest>,
     pub refresh: UnboundedSender<()>,
+    pub rpc: UnboundedSender<PanelRpc>,
     pub settings: SettingsWriter,
 }
 
@@ -51,6 +120,11 @@ impl Backend {
         let (event_tx, events) = mpsc::unbounded_channel();
         let (web, web_rx) = mpsc::unbounded_channel();
         let (refresh, refresh_rx) = mpsc::unbounded_channel();
+        let (rpc, rpc_rx) = mpsc::unbounded_channel();
+        let web_manager = Arc::new(AsyncMutex::new(WebState {
+            manager: WebServerManager::default(),
+            port: config.web_server.port,
+        }));
         let settings = SettingsWriter::start(hub.clone(), config, event_tx.clone());
         if config.web_server.enabled {
             web.send(WebRequest::Start)
@@ -60,11 +134,12 @@ impl Backend {
         start_alerts(hub.clone());
         tokio::spawn(refresh_worker(hub.clone(), refresh_rx, event_tx.clone()));
         tokio::spawn(web_worker(
-            hub,
-            config.web_server.port,
+            hub.clone(),
+            Arc::clone(&web_manager),
             web_rx,
             event_tx.clone(),
         ));
+        tokio::spawn(rpc_worker(hub, web_manager, rpc_rx, event_tx.clone()));
         tokio::spawn(countdown(event_tx.clone()));
         tokio::spawn(watch_fullscreen(event_tx.clone()));
         Self {
@@ -72,6 +147,7 @@ impl Backend {
             event_tx,
             web,
             refresh,
+            rpc,
             settings,
         }
     }
@@ -186,21 +262,21 @@ fn report_error(events: &UnboundedSender<AppEvent>, error: String) {
 
 async fn web_worker(
     hub: WatchHub,
-    port: u16,
+    web_manager: Arc<AsyncMutex<WebState>>,
     mut requests: UnboundedReceiver<WebRequest>,
     events: UnboundedSender<AppEvent>,
 ) {
-    let mut manager = WebServerManager::default();
     while let Some(request) = requests.recv().await {
-        let status = manager.status(port);
+        let mut web = web_manager.lock().await;
+        let configured_port = web.port;
+        let status = web.manager.status(configured_port);
         match request {
             WebRequest::Start | WebRequest::Toggle => {
-                // Resolve queued toggles serially against the actual listener.
                 let desired = WebServerConfig {
                     enabled: request == WebRequest::Start || !status.running,
-                    port,
+                    port: configured_port,
                 };
-                apply_web(&mut manager, &hub, desired, request, &events).await;
+                apply_web(&mut web.manager, &hub, desired, request, &events).await;
             }
             WebRequest::OpenBrowser => {
                 let Some(url) = status.url else {
@@ -211,6 +287,7 @@ async fn web_worker(
                     });
                     continue;
                 };
+                drop(web);
                 let events = events.clone();
                 tokio::spawn(async move {
                     let result = spawn_blocking(move || open::that(url)).await;
@@ -224,7 +301,7 @@ async fn web_worker(
             }
         }
     }
-    manager.stop().await;
+    web_manager.lock().await.manager.stop().await;
 }
 
 async fn apply_web(
@@ -250,4 +327,239 @@ async fn apply_web(
         request,
         error,
     });
+}
+
+async fn rpc_worker(
+    hub: WatchHub,
+    web_manager: Arc<AsyncMutex<WebState>>,
+    mut requests: UnboundedReceiver<PanelRpc>,
+    events: UnboundedSender<AppEvent>,
+) {
+    while let Some(rpc) = requests.recv().await {
+        match rpc {
+            // Await mutations in receive order. Reads and network previews run independently.
+            PanelRpc::SaveFullConfig { base, edited } => {
+                let result = save_full_config_inner(&hub, &web_manager, *base, *edited)
+                    .await
+                    .map_err(|err| format!("保存设置失败，{err:#}"));
+                let _ = events.send(AppEvent::FullConfigSaved { result });
+            }
+            PanelRpc::SavePricingOverride {
+                model_id,
+                override_price,
+            } => {
+                let result = mutate_pricing_override(&hub, model_id, Some(override_price)).await;
+                let _ = events.send(AppEvent::PricingMutationDone { result });
+            }
+            PanelRpc::DeletePricingOverride { model_id } => {
+                let result = mutate_pricing_override(&hub, model_id, None).await;
+                let _ = events.send(AppEvent::PricingMutationDone { result });
+            }
+            PanelRpc::LoadEffectivePricing => {
+                let hub = hub.clone();
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let rows = spawn_blocking(move || hub.versioned_pricing())
+                        .await
+                        .map_err(|err| err.to_string())
+                        .and_then(|res| res.map_err(|err| format!("{err:#}")));
+                    let _ = events.send(AppEvent::EffectivePricingLoaded { rows });
+                });
+            }
+            PanelRpc::LoadSessionRequests { request_id, query } => {
+                let hub = hub.clone();
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let page = spawn_blocking(move || hub.session_requests(&query))
+                        .await
+                        .map_err(|err| err.to_string())
+                        .and_then(|res| res.map_err(|err| format!("{err:#}")));
+                    let _ = events.send(AppEvent::SessionRequestsLoaded { request_id, page });
+                });
+            }
+            PanelRpc::PreviewOfficialPricing => {
+                let hub = hub.clone();
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let report = spawn_blocking(move || hub.preview_pricing_update())
+                        .await
+                        .map_err(|err| err.to_string())
+                        .and_then(|res| res.map_err(|err| format!("{err:#}")));
+                    let _ = events.send(AppEvent::OfficialPricingPreviewed { report });
+                });
+            }
+            PanelRpc::ApplyOfficialPricing {
+                proposed_toml,
+                file_version,
+            } => {
+                let hub = hub.clone();
+                let error =
+                    spawn_blocking(move || hub.apply_pricing_update(&proposed_toml, &file_version))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(std::convert::identity)
+                        .err()
+                        .map(|err| format!("{err:#}"));
+                let _ = events.send(AppEvent::OfficialPricingApplied { error });
+            }
+            PanelRpc::SetupAgyStatusline { uninstall } => {
+                let hub = hub.clone();
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let res = spawn_blocking(move || {
+                        let settings_path = default_agy_settings_path();
+                        let command = if uninstall {
+                            None
+                        } else {
+                            let live = hub.config()?.antigravity.resolved_live_file();
+                            Some(statusline_command(&resolve_sibling_cli()?, &live)?)
+                        };
+                        let message = configure_agy_statusline(
+                            &settings_path,
+                            command.as_deref(),
+                            true,
+                            uninstall,
+                        )?;
+                        hub.trigger_force_refresh();
+                        Ok::<_, anyhow::Error>(message)
+                    })
+                    .await
+                    .map_err(|err| err.to_string())
+                    .and_then(|r| r.map_err(|err| format!("{err:#}")));
+                    let _ = events.send(AppEvent::StatuslineSetupDone { result: res });
+                });
+            }
+            PanelRpc::OpenExternalUrl(url) => {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    match validate_external_url(&url) {
+                        Ok(safe) => {
+                            let res = spawn_blocking(move || open::that(safe)).await;
+                            if let Ok(Err(err)) = res {
+                                report_error(&events, format!("打开链接失败，{err}"));
+                            } else if let Err(err) = res {
+                                report_error(&events, format!("打开链接失败，{err}"));
+                            }
+                        }
+                        Err(err) => {
+                            report_error(&events, format!("{err:#}"));
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn save_full_config_inner(
+    hub: &WatchHub,
+    web_manager: &Arc<AsyncMutex<WebState>>,
+    base: AppConfig,
+    edited: AppConfig,
+) -> anyhow::Result<(Box<AppConfig>, WebServerStatus, Option<String>)> {
+    let hub_read = hub.clone();
+    let previous = spawn_blocking(move || hub_read.config())
+        .await
+        .map_err(anyhow::Error::from)??;
+    let mut merged = previous.clone();
+    merge_config_edit(&mut merged, &base, &edited)?;
+    validate_config(&merged)?;
+
+    let raw_hotkey = merged.desktop.global_hotkey.trim();
+    if !raw_hotkey.is_empty() && raw_hotkey.parse::<HotKey>().is_err() {
+        return Err(anyhow!("全局热键格式无效: {raw_hotkey}"));
+    }
+
+    for (model, rates) in &merged.pricing.overrides {
+        if previous.pricing.overrides.get(model) != Some(rates)
+            && !quota_core::pricing::is_valid_override(rates)
+        {
+            return Err(anyhow!(
+                "模型 {model} 的单价必须是有限的非负数且小于 $1000/1M"
+            ));
+        }
+    }
+
+    let prepared = web_manager
+        .lock()
+        .await
+        .manager
+        .prepare(&merged.web_server)
+        .await?;
+
+    let hub_save = hub.clone();
+    let mut comparable = previous;
+    comparable.desktop = merged.desktop.clone();
+    comparable.web_server = merged.web_server.clone();
+    let needs_refresh = merged != comparable;
+    let saved = spawn_blocking(move || {
+        hub_save.reload_config(merged)?;
+        hub_save.config()
+    })
+    .await??;
+
+    let mut web = web_manager.lock().await;
+    web.manager
+        .apply(hub, saved.web_server.enabled, prepared)
+        .await;
+    web.port = saved.web_server.port;
+    let web_status = web.manager.status(web.port);
+    drop(web);
+    let warning = if needs_refresh {
+        refresh_after_save(hub).await
+    } else {
+        None
+    };
+    Ok((Box::new(saved), web_status, warning))
+}
+
+// Commit and refresh are separate outcomes. Never discard a committed change on scan failure.
+async fn refresh_after_save(hub: &WatchHub) -> Option<String> {
+    let hub = hub.clone();
+    spawn_blocking(move || hub.force_refresh().map(|_| ()))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(std::convert::identity)
+        .err()
+        .map(|err| format!("数据刷新失败，{err:#}。请重试刷新"))
+}
+
+async fn mutate_pricing_override(
+    hub: &WatchHub,
+    model_id: String,
+    edit: Option<PriceOverrideEdit>,
+) -> Result<(PricingConfig, String, Option<String>), String> {
+    let writer = hub.clone();
+    let notice = if edit.is_some() {
+        format!("已保存模型 {model_id} 的自定义单价")
+    } else {
+        format!("已删除模型 {model_id} 的自定义单价")
+    };
+    let pricing = spawn_blocking(move || writer.edit_pricing_override(&model_id, edit))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("更新单价失败，{err:#}"))?;
+    Ok((pricing, notice, refresh_after_save(hub).await))
+}
+
+fn resolve_sibling_cli() -> anyhow::Result<std::path::PathBuf> {
+    let filename = if cfg!(windows) {
+        "ai-quota-cli.exe"
+    } else {
+        "ai-quota-cli"
+    };
+    let exe = std::env::current_exe().context("无法读取桌面程序路径")?;
+    let path = exe
+        .parent()
+        .map(|dir| dir.join(filename))
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(filename))
+                .find(|path| path.is_file())
+        })
+        .ok_or_else(|| anyhow!("找不到 {filename}，请重新安装带命令行组件的 AI Quota"))?;
+    Ok(path)
 }

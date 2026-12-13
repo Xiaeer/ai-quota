@@ -8,8 +8,7 @@
 
 - **单一 Rust 核心 (`crates/quota-core`)**：事件驱动增量监听（`750ms` 防抖 + `5s` 最小间隔 + `30s` 空闲兜底）、统一 SQLite 持久化账本（`~/.ai-quota/ledger.sqlite`）、声明式历史分段定价、四维决策引擎。
 - **独立极速原生 CLI (`crates/quota-cli`)**：毫秒级冷启动承接 Antigravity 官方 `statusLine` 高频钩子，支持 `--once` / `--json` / 官方价格页 Diff 检查。
-- **Tauri 2 桌面端 (`crates/quota-desktop` + `ui/`)**：系统托盘、全局热键（`Alt+Shift+Q`）、可吸边/全屏自动避让的悬浮迷你胶囊、Windows 11 毛玻璃快查弹窗、完整复盘大盘，以及默认关闭、严格绑定 `127.0.0.1` 的可选本地只读浏览器大盘（HTTP + SSE）。
-- **Windows 原生桌面端 (`crates/quota-gpui`)** 使用 GPUI 渲染悬浮胶囊和快查弹窗。右键胶囊或托盘图标可切换主题、调整胶囊显示、启用本地只读 WebUI 并在浏览器打开大盘。两个桌面端共用本地配置和账本。
+- **Windows 原生桌面端 (`crates/quota-gpui`)** 使用 GPUI 渲染悬浮胶囊、快查弹窗和主面板，支持系统托盘、全局热键（`Alt+Shift+Q`）、吸边和全屏避让。右键胶囊或托盘图标可切换主题、启用本地只读 WebUI 并在默认浏览器打开大盘。WebUI 默认关闭，仅监听 `127.0.0.1`。
 
 鼠标停在胶囊上片刻即可预览快查。移入弹窗后可按 `R` 刷新、按 `Esc` 关闭。鼠标移出两个窗口后，悬停打开的弹窗会收起。在大盘「价格表与设置」中关闭「鼠标悬停时打开快查弹窗」并保存即可改用单击。
 
@@ -41,6 +40,24 @@ outputPerM = 24.0
 
 桌面和 CLI 安装的 AGY 钩子会把已解析的 `antigravity.liveFile` 写入启动参数。更改这个路径后，可通过桌面设置或 `setup-statusline` 更新原有的 AI Quota 钩子。
 
+## Windows x64 原生安装包
+
+在仓库根目录用 PowerShell 打包。构建机需要 Rust MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK、Node.js 22、NSIS 3 和 7-Zip。脚本支持从 PATH 或默认安装目录查找 NSIS 和 7-Zip，也能复用此前 Tauri 下载的 NSIS。
+
+```powershell
+# 首次构建或前端依赖变动时执行
+npm.cmd --prefix ui ci
+
+# 编译原生桌面端和 CLI，生成并校验 NSIS 安装包
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
+```
+
+安装包位于 `target\public-nsis\x86_64-pc-windows-msvc\release\bundle\nsis\AI Quota_<版本号>_x64-setup.exe`。脚本从 Cargo 读取版本号，检查运行依赖，并解包校验 `ai-quota-gpui.exe` 和 `ai-quota-cli.exe` 与本次构建产物一致。安装后两个程序位于同一目录。可选 WebUI 的静态资源内嵌在主程序中，用户无需安装 Node.js 或 WebView2。
+
+安装完成页可勾选「创建桌面快捷方式」，默认不勾选。开始菜单始终提供程序入口。覆盖安装会保留已有的桌面快捷方式，静默安装不会新建桌面快捷方式。
+
+升级时请选择原安装目录。若 AI Quota 或 CLI 正在运行，安装器会询问是否结束对应进程并继续。请先保存更改，或选择取消后自行退出。静默安装遇到占用会停止。安装器识别到旧版注册信息后会移除 `ai-quota-desktop.exe`，更新快捷方式和指向该程序的开机启动项。配置和账本继续保存在 `~/.ai-quota/`，系统中已有的 WebView2 不受影响。
+
 ## 开发与构建命令
 
 从仓库根目录运行以下 PowerShell 命令。
@@ -48,7 +65,7 @@ outputPerM = 24.0
 ```powershell
 # 1. 前端依赖与构建（React 19 + Tailwind CSS v4）
 Push-Location ui
-npm install
+npm ci
 npm run typecheck
 npm run lint
 npm run build
@@ -66,13 +83,9 @@ cargo build --release -p quota-cli
 .\target\release\ai-quota-cli.exe --once
 .\target\release\ai-quota-cli.exe setup-statusline
 
-# 4. 运行或打包 Tauri 2 桌面端
-npx --prefix ui tauri dev
-npx --prefix ui tauri build
-
-# 5. Windows 原生端（首次运行前在 ui 下执行 npm ci）
+# 4. 运行 Windows 原生端
 # Cargo 会检查 WebUI 源码和产物指纹，按需重新构建 ui/dist。
 cargo run --release -p quota-gpui
 ```
 
-桌面打包会编译并携带 `ai-quota-cli`。Windows 安装后，CLI 与桌面程序位于同一目录。
+旧版 Tauri 桌面端源码保留在 `crates/quota-desktop`，仍参与 `--workspace` 全量测试。仅维护旧版时使用 `npx --prefix ui tauri dev` 或 `npx --prefix ui tauri build`。原生发布脚本只构建 GPUI 桌面端、CLI 和它们的依赖。

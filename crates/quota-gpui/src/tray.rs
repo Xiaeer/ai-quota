@@ -13,9 +13,11 @@ use crate::win32::ScreenRect;
 pub struct TrayHost {
     pub tray: TrayIcon,
     pub menu: Menu,
+    item_popover: MenuItem,
     item_pill: CheckMenuItem,
     item_pill_tps: CheckMenuItem,
     item_pill_hover: CheckMenuItem,
+    item_autostart: CheckMenuItem,
     item_web: CheckMenuItem,
     item_open_web: MenuItem,
     item_theme: MenuItem,
@@ -26,8 +28,15 @@ pub struct TrayHost {
 impl TrayHost {
     pub fn install(config: &AppConfig, tx: UnboundedSender<HostCommand>) -> Result<Self> {
         let icon = load_tray_icon()?;
+        let autostart = crate::win32::is_autostart_enabled().unwrap_or(config.desktop.autostart);
 
-        let item_popover = MenuItem::with_id("popover", "打开 / 收起快查弹窗", true, None);
+        let item_main_panel = MenuItem::with_id("main-panel", "打开主面板", true, None);
+        let item_popover = MenuItem::with_id(
+            "popover",
+            popover_menu_label(&config.desktop.global_hotkey),
+            true,
+            None,
+        );
         let item_pill =
             CheckMenuItem::with_id("pill", "显示悬浮胶囊", true, config.desktop.show_pill, None);
         let item_pill_tps = CheckMenuItem::with_id(
@@ -44,9 +53,12 @@ impl TrayHost {
             config.desktop.pill_hover_popover,
             None,
         );
+        let item_autostart =
+            CheckMenuItem::with_id("autostart", "Windows 开机自动启动", true, autostart, None);
         let item_theme =
             MenuItem::with_id("theme", theme_menu_label(&config.desktop.theme), true, None);
         let item_refresh = MenuItem::with_id("refresh", "立即刷新本地日志", true, None);
+        let sep_web = PredefinedMenuItem::separator();
         let item_web = CheckMenuItem::with_id(
             "web",
             "启用本地只读 WebUI (127.0.0.1)",
@@ -54,18 +66,21 @@ impl TrayHost {
             config.web_server.enabled,
             None,
         );
-        let item_open_web = MenuItem::with_id("open-web", "在浏览器打开完整复盘大盘", false, None);
+        let item_open_web = MenuItem::with_id("open-web", "在浏览器打开只读面板", false, None);
         let sep = PredefinedMenuItem::separator();
         let item_quit = MenuItem::with_id("quit", "退出 AI Quota (GPUI)", true, None);
 
         let menu = Menu::new();
         menu.append_items(&[
+            &item_main_panel,
             &item_popover,
             &item_pill,
             &item_pill_tps,
             &item_pill_hover,
+            &item_autostart,
             &item_theme,
             &item_refresh,
+            &sep_web,
             &item_web,
             &item_open_web,
             &sep,
@@ -100,6 +115,7 @@ impl TrayHost {
             let id = event.id().0.as_str();
             crate::log_info(&format!("menu event id={id}"));
             let cmd = match id {
+                "main-panel" => HostCommand::OpenMainPanel,
                 "popover" => HostCommand::TogglePopover {
                     anchor: None,
                     toggle: true,
@@ -108,6 +124,7 @@ impl TrayHost {
                 "pill" => HostCommand::ChangePreference(Preference::ToggleShowPill),
                 "pill-tps" => HostCommand::ChangePreference(Preference::TogglePillMode),
                 "pill-hover" => HostCommand::ChangePreference(Preference::TogglePillHoverPopover),
+                "autostart" => HostCommand::ChangePreference(Preference::ToggleAutostart),
                 "theme" => HostCommand::ChangePreference(Preference::CycleTheme),
                 "refresh" => HostCommand::ForceRefresh,
                 "web" => HostCommand::ToggleWebServer,
@@ -141,9 +158,11 @@ impl TrayHost {
         let mut host = Self {
             tray,
             menu,
+            item_popover,
             item_pill,
             item_pill_tps,
             item_pill_hover,
+            item_autostart,
             item_web,
             item_open_web,
             item_theme,
@@ -159,11 +178,14 @@ impl TrayHost {
     pub fn sync_menu(&self, store: &QuotaStore) {
         let config = &store.config;
         let web = &store.web_status;
+        self.item_popover
+            .set_text(popover_menu_label(&config.desktop.global_hotkey));
         self.item_pill.set_checked(config.desktop.show_pill);
         self.item_pill_tps
             .set_checked(config.desktop.pill_mode == "quota-tps");
         self.item_pill_hover
             .set_checked(config.desktop.pill_hover_popover);
+        self.item_autostart.set_checked(store.autostart_enabled);
         self.item_theme
             .set_text(theme_menu_label(&config.desktop.theme));
         self.item_web.set_enabled(store.web_pending == 0);
@@ -172,9 +194,9 @@ impl TrayHost {
             .set_enabled(store.web_pending == 0 && web.running && web.url.is_some());
         if let Some(url) = &web.url {
             self.item_open_web
-                .set_text(format!("在浏览器打开复盘大盘 ({url})"));
+                .set_text(format!("在浏览器打开只读面板 ({url})"));
         } else {
-            self.item_open_web.set_text("在浏览器打开完整复盘大盘");
+            self.item_open_web.set_text("在浏览器打开只读面板");
         }
     }
 
@@ -196,13 +218,20 @@ impl TrayHost {
         if self.active_hotkey == desired {
             return Ok(());
         }
-        if let Some(prev) = self.active_hotkey.take() {
-            let _ = manager.unregister(prev);
-        }
         if let Some(next) = desired {
-            manager.register(next).context("全局热键注册失败")?;
-            self.active_hotkey = Some(next);
+            manager
+                .register(next)
+                .context("全局热键注册失败，可能已被占用")?;
         }
+        if let Some(prev) = self.active_hotkey
+            && let Err(err) = manager.unregister(prev)
+        {
+            if let Some(next) = desired {
+                let _ = manager.unregister(next);
+            }
+            return Err(err).context("无法注销原有全局热键");
+        }
+        self.active_hotkey = desired;
         Ok(())
     }
 
@@ -217,6 +246,15 @@ impl TrayHost {
         }
         #[cfg(not(target_os = "windows"))]
         let _ = hwnd;
+    }
+}
+
+fn popover_menu_label(hotkey: &str) -> String {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        "打开 / 收起快查弹窗".to_owned()
+    } else {
+        format!("打开 / 收起快查弹窗 ({trimmed})")
     }
 }
 
