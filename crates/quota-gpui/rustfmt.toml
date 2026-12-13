@@ -1,0 +1,2 @@
+# Keep shared modules formatted consistently with the other workspace crates.
+style_edition = "2021"

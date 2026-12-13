@@ -4,10 +4,11 @@ members = [
     "crates/quota-core",
     "crates/quota-cli",
     "crates/quota-desktop",
+    "crates/quota-gpui",
 ]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
 license = "MIT"
 authors = ["ai-quota"]

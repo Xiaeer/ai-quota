@@ -9,6 +9,7 @@
 - **单一 Rust 核心 (`crates/quota-core`)**：事件驱动增量监听（`750ms` 防抖 + `5s` 最小间隔 + `30s` 空闲兜底）、统一 SQLite 持久化账本（`~/.ai-quota/ledger.sqlite`）、声明式历史分段定价、四维决策引擎。
 - **独立极速原生 CLI (`crates/quota-cli`)**：毫秒级冷启动承接 Antigravity 官方 `statusLine` 高频钩子，支持 `--once` / `--json` / 官方价格页 Diff 检查。
 - **Tauri 2 桌面端 (`crates/quota-desktop` + `ui/`)**：系统托盘、全局热键（`Alt+Shift+Q`）、可吸边/全屏自动避让的悬浮迷你胶囊、Windows 11 毛玻璃快查弹窗、完整复盘大盘，以及默认关闭、严格绑定 `127.0.0.1` 的可选本地只读浏览器大盘（HTTP + SSE）。
+- **Windows 原生桌面端 (`crates/quota-gpui`)** 使用 GPUI 渲染悬浮胶囊和快查弹窗。右键胶囊或托盘图标可切换主题、调整胶囊显示、启用本地只读 WebUI 并在浏览器打开大盘。两个桌面端共用本地配置和账本。
 
 鼠标停在胶囊上片刻即可预览快查。移入弹窗后可按 `R` 刷新、按 `Esc` 关闭。鼠标移出两个窗口后，悬停打开的弹窗会收起。在大盘「价格表与设置」中关闭「鼠标悬停时打开快查弹窗」并保存即可改用单击。
 
@@ -68,6 +69,10 @@ cargo build --release -p quota-cli
 # 4. 运行或打包 Tauri 2 桌面端
 npx --prefix ui tauri dev
 npx --prefix ui tauri build
+
+# 5. Windows 原生端（首次运行前在 ui 下执行 npm ci）
+# Cargo 会检查 WebUI 源码和产物指纹，按需重新构建 ui/dist。
+cargo run --release -p quota-gpui
 ```
 
 桌面打包会编译并携带 `ai-quota-cli`。Windows 安装后，CLI 与桌面程序位于同一目录。

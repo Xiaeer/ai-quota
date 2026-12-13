@@ -1,0 +1,341 @@
+use chrono::Utc;
+use gpui::{
+    div, img, prelude::*, px, relative, rgba, Context, Entity, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Window,
+};
+use quota_core::model::{FreshnessState, PillHealthTone, ProviderId};
+
+use crate::assets::{embedded_image, ANTIGRAVITY_LOGO_PATH, CODEX_LOGO_PATH};
+use crate::format::{format_duration_short, format_tokens, is_old_tps, seconds_until};
+use crate::state::{HostCommand, QuotaStore};
+use crate::theme::{mono_font_family, ui_font_family, ResolvedTheme, ThemePalette};
+use crate::win32;
+
+pub struct PillView {
+    store: Entity<QuotaStore>,
+    drag_origin: Option<Point<Pixels>>,
+    drag_started: bool,
+    last_window_hovered: bool,
+}
+
+impl PillView {
+    pub fn new(store: Entity<QuotaStore>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        Self {
+            store,
+            drag_origin: None,
+            drag_started: false,
+            last_window_hovered: false,
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        match event.button {
+            MouseButton::Left => {
+                self.drag_origin = Some(event.position);
+                self.drag_started = false;
+            }
+            MouseButton::Right => {
+                self.drag_origin = None;
+                self.drag_started = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag_origin = None;
+            self.drag_started = false;
+            return;
+        }
+        if self.drag_started {
+            return;
+        }
+        let Some(origin) = self.drag_origin else {
+            return;
+        };
+        let dx = (event.position.x - origin.x).abs();
+        let dy = (event.position.y - origin.y).abs();
+        if dx > px(4.0) || dy > px(4.0) {
+            self.drag_origin = None;
+            self.drag_started = true;
+            if let Some(hwnd) = win32::hwnd_from_window(window) {
+                self.store
+                    .read(cx)
+                    .send(HostCommand::StartPillDrag { hwnd });
+            }
+        }
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.button {
+            MouseButton::Left => {
+                let was_click = self.drag_origin.take().is_some() && !self.drag_started;
+                self.drag_started = false;
+                if was_click {
+                    let store = self.store.read(cx);
+                    // In hover auto-open mode, left-click on the pill is disabled (hover opens,
+                    // drag moves, right-click opens menu).
+                    if !store.config.desktop.pill_hover_popover {
+                        store.send(HostCommand::TogglePopover {
+                            anchor: None,
+                            toggle: true,
+                            activate: true,
+                        });
+                    }
+                }
+            }
+            MouseButton::Right => {
+                // Trigger native context menu on button UP after GPUI releases mouse capture.
+                self.drag_origin = None;
+                self.drag_started = false;
+                if let Some(hwnd) = win32::hwnd_from_window(window) {
+                    self.store.read(cx).send(HostCommand::ShowPillMenu { hwnd });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Render for PillView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Track true Win32 window-level hover (WM_MOUSEMOVE + WM_MOUSELEAVE) instead of
+        // div().on_hover, which misses WM_MOUSELEAVE and gets wedged if modal drag eats WM_LBUTTONUP.
+        let win_hovered = window.is_window_hovered();
+        if win_hovered != self.last_window_hovered {
+            self.last_window_hovered = win_hovered;
+            self.store
+                .read(cx)
+                .send(HostCommand::SetPillHovered(win_hovered));
+        }
+
+        let store = self.store.read(cx);
+        let theme_kind = ResolvedTheme::resolve(&store.config.desktop.theme, window.appearance());
+        let palette = ThemePalette::for_theme(theme_kind);
+        let hovered = store.pill_hovered;
+        let docked = store.pill_docked;
+        let mode_tps = store.config.desktop.pill_mode == "quota-tps";
+        let idle_opacity = store.config.desktop.pill_idle_opacity.clamp(0.15, 1.0) as f32;
+        let opacity = if hovered { 1.0 } else { idle_opacity };
+        let now_ms = Utc::now().timestamp_millis();
+
+        let providers = store
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.pill.providers.as_slice())
+            .unwrap_or_default();
+        let has_pill_data = store.snapshot.is_some();
+        let last_error = store.last_error.as_ref();
+
+        let outer = div()
+            .id("ai-quota-pill-root")
+            .size_full()
+            .bg(rgba(0x00000000))
+            .font_family(ui_font_family())
+            .text_color(palette.text_primary)
+            .opacity(opacity)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up));
+
+        if docked {
+            let mut strip = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(3.0));
+            if providers.is_empty() {
+                strip = strip.child(div().flex_1().bg(palette.tone_empty));
+            } else {
+                for badge in providers {
+                    let expired = badge.freshness == FreshnessState::Expired
+                        || seconds_until(badge.reset_at_ms, now_ms) == Some(0);
+                    let tone = if expired {
+                        PillHealthTone::Empty
+                    } else {
+                        badge.tone
+                    };
+                    strip = strip.child(div().flex_1().bg(palette.pill_dot_color(tone)));
+                }
+            }
+            return outer.child(strip);
+        }
+
+        let mut body = div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .rounded_full()
+            .bg(palette.bg_pill)
+            .border_1()
+            .border_color(if hovered {
+                palette.border_strong
+            } else {
+                palette.border_subtle
+            })
+            .overflow_hidden();
+
+        if providers.is_empty() {
+            let label = if last_error.is_some() {
+                "读取失败"
+            } else if has_pill_data {
+                "未启用平台"
+            } else {
+                "AI Quota"
+            };
+            body = body.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(if last_error.is_some() {
+                        palette.text_warn
+                    } else {
+                        palette.text_secondary
+                    })
+                    .child(label),
+            );
+            return outer.child(body);
+        }
+
+        for badge in providers {
+            let reset_secs = seconds_until(badge.reset_at_ms, now_ms);
+            let expired = badge.freshness == FreshnessState::Expired || reset_secs == Some(0);
+            let pct = if expired {
+                None
+            } else {
+                badge.remaining_percent
+            };
+            let tone = if expired {
+                PillHealthTone::Empty
+            } else {
+                badge.tone
+            };
+            let stale = badge.freshness == FreshnessState::Stale || expired;
+            let estimate = badge.freshness == FreshnessState::OfflineEstimated;
+            let old_tps = badge.last_tps.is_some() && is_old_tps(badge.last_tps_at_ms, now_ms);
+            let reset_text = reset_secs.map(|s| format_duration_short(Some(s)));
+            let detail = if mode_tps {
+                if old_tps {
+                    Some("旧TPS".to_string())
+                } else if let Some(tps) = badge.last_tps {
+                    Some(format!(
+                        "{}t/s",
+                        format_tokens(tps.round().max(0.0) as u64, true)
+                    ))
+                } else {
+                    reset_text
+                }
+            } else if badge.freshness == FreshnessState::Live && tone == PillHealthTone::Danger {
+                reset_text
+            } else {
+                None
+            };
+
+            let logo_path = match badge.provider {
+                ProviderId::Antigravity => ANTIGRAVITY_LOGO_PATH,
+                ProviderId::Codex => CODEX_LOGO_PATH,
+            };
+
+            let mut item = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(3.5))
+                .child(
+                    img(embedded_image(logo_path))
+                        .size(px(18.0))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Contain),
+                );
+
+            if pct.is_some() {
+                item = item.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(palette.text_secondary)
+                        .child(badge.window_label.clone()),
+                );
+            }
+
+            item = item.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono_font_family())
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(palette.pill_text_color(tone))
+                    .child(match pct {
+                        Some(v) => format!("{}%", v.round() as i64),
+                        None => "—".to_string(),
+                    }),
+            );
+
+            if stale || estimate {
+                item = item.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(palette.text_secondary)
+                        .child(if stale { "旧" } else { "估" }),
+                );
+            }
+
+            if let Some(detail_text) = detail {
+                item = item.child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_family(mono_font_family())
+                        .text_size(px(11.0))
+                        .text_color(palette.text_secondary)
+                        .child(detail_text),
+                );
+            } else if !mode_tps && let Some(v) = pct {
+                let frac = (v / 100.0).clamp(0.0, 1.0) as f32;
+                item = item.child(
+                    div()
+                        .h(px(6.0))
+                        .w(px(22.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(palette.bg_track)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(frac))
+                                .rounded_full()
+                                .bg(palette.pill_dot_color(tone)),
+                        ),
+                );
+            }
+
+            body = body.child(item);
+        }
+
+        outer.child(body)
+    }
+}

@@ -12,7 +12,7 @@ use crate::aggregator::{archive_completed_cycles_before_prune, project_dashboard
 use crate::alerts::{AlertEngine, ALERT_RETENTION_MS};
 use crate::config::{
     default_config_path, default_fetched_pricing_path, default_ledger_path, load_config,
-    save_config_changes, AppConfig, CodexConfig,
+    save_config_changes, AppConfig, CodexConfig, DesktopConfig, WebServerConfig,
 };
 use crate::forecast::SNAPSHOT_FRESHNESS_MS;
 use crate::ledger::{Ledger, ScanScope};
@@ -639,12 +639,23 @@ impl WatchHub {
     }
 
     pub fn update_pill_position(&self, x: i32, y: i32) -> Result<()> {
+        self.update_desktop_settings(|desktop, _| {
+            desktop.pill_x = Some(x);
+            desktop.pill_y = Some(y);
+        })
+    }
+
+    /// Apply a native host's preferences and drag position in one disk write.
+    /// Neither group affects the source watch schedule.
+    pub fn update_desktop_settings(
+        &self,
+        edit: impl FnOnce(&mut DesktopConfig, &mut WebServerConfig),
+    ) -> Result<()> {
         let mut engine = self.lock_engine()?;
-        let desktop = &engine.config.desktop;
-        if desktop.pill_x != Some(x) || desktop.pill_y != Some(y) {
-            let mut config = engine.config.clone();
-            config.desktop.pill_x = Some(x);
-            config.desktop.pill_y = Some(y);
+        let mut config = engine.config.clone();
+        edit(&mut config.desktop, &mut config.web_server);
+        if config.desktop != engine.config.desktop || config.web_server != engine.config.web_server
+        {
             engine.reload_config(config, true)?;
         }
         Ok(())
@@ -742,6 +753,12 @@ impl WatchHub {
             self.updates.refresh(engine, false, now_ms)?;
         }
         Ok(())
+    }
+
+    /// Initialize deferred subscribers without copying either published view.
+    pub fn ensure_published(&self) -> Result<()> {
+        let mut engine = self.lock_engine()?;
+        self.ensure_fresh(&mut engine)
     }
 
     pub fn current_dashboard(&self) -> Result<DashboardViewModel> {
