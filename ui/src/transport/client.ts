@@ -11,6 +11,7 @@ import type {
   ProviderId,
   SessionRequestsPage,
   WebServerStatus,
+  WindowCacheConfig,
 } from "../types/quota";
 
 export function isTauriRuntime(): boolean {
@@ -142,6 +143,12 @@ export async function forceRefresh(): Promise<DashboardViewModel> {
     return invoke<DashboardViewModel>("force_refresh");
   }
   return fetchDashboardSnapshot();
+}
+
+export async function fetchWindowCache(signal: AbortSignal): Promise<WindowCacheConfig> {
+  const resp = await fetch("/api/v1/window-cache", { signal });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return (await resp.json()) as WindowCacheConfig;
 }
 
 export async function getConfig(): Promise<AppConfig> {

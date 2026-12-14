@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{self, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,9 +46,10 @@ pub struct QuotaEngine {
     pub alert_engine: AlertEngine,
     pub diagnostics: HashMap<ProviderId, ProviderDiagnostics>,
     pub revision: u64,
-    pub latest_dashboard: Option<DashboardViewModel>,
-    pub latest_pill: Option<PillSnapshot>,
+    pub latest_dashboard: Option<Arc<DashboardViewModel>>,
+    pub latest_pill: Option<Arc<PillSnapshot>>,
     data_generations: HashMap<ProviderId, i64>,
+    last_full_projection_ms: Option<i64>,
     next_rolling_expiry_ms: Option<i64>,
 }
 
@@ -90,6 +92,7 @@ impl QuotaEngine {
             latest_dashboard: None,
             latest_pill: None,
             data_generations: HashMap::new(),
+            last_full_projection_ms: None,
             next_rolling_expiry_ms: None,
         };
         engine.adopt_legacy_scopes();
@@ -156,6 +159,9 @@ impl QuotaEngine {
         if codex_changed {
             self.codex_provider = CodexProvider::from_config(&new_cfg.codex);
         }
+        if self.config != new_cfg {
+            self.last_full_projection_ms = None;
+        }
         self.config = new_cfg;
         if agy_changed || codex_changed {
             self.adopt_legacy_scopes();
@@ -204,9 +210,24 @@ impl QuotaEngine {
         force_rebuild: bool,
         now_ms: i64,
     ) -> Result<(bool, DashboardViewModel, PillSnapshot, Vec<AlertEvent>)> {
+        let (changed, alerts) = self.refresh_inner(force_rebuild, now_ms, false)?;
+        let vm = self
+            .latest_dashboard
+            .as_deref()
+            .expect("refreshed dashboard");
+        let pill = self.latest_pill.as_deref().expect("refreshed pill");
+        Ok((changed, vm.clone(), pill.clone(), alerts))
+    }
+
+    fn refresh_inner(
+        &mut self,
+        force_rebuild: bool,
+        now_ms: i64,
+        automatic: bool,
+    ) -> Result<(bool, Vec<AlertEvent>)> {
         let pricing_changed = self.refresh_pricing();
-        let mut any_changed =
-            force_rebuild || pricing_changed || self.snapshot_needs_refresh(now_ms);
+        let rebuild_all = force_rebuild || pricing_changed || self.snapshot_needs_refresh(now_ms);
+        let mut any_changed = rebuild_all;
         let scopes = self.scopes();
         let mut active = Vec::new();
 
@@ -231,6 +252,8 @@ impl QuotaEngine {
             });
             let out = if force_rebuild {
                 collector.verify_and_collect(&mut self.ledger, now_ms)?
+            } else if automatic {
+                collector.collect_automatic(&mut self.ledger, now_ms)?
             } else {
                 collector.collect_incremental(&mut self.ledger, now_ms)?
             };
@@ -263,6 +286,26 @@ impl QuotaEngine {
             // Record the input generation before reading the dashboard so a concurrent
             // commit is detectable at the next refresh even if it advanced the file cursors.
             let input_generations = self.read_generations(&active)?;
+            // Reuse only committed, generation-matched data. Keep the earliest
+            // previous expiry and bound reuse across successive partial refreshes.
+            let mut reusable = Vec::new();
+            if automatic
+                && !rebuild_all
+                && self
+                    .last_full_projection_ms
+                    .is_some_and(|at| (0..OFFLINE_BUDGET_REFRESH_MS).contains(&(now_ms - at)))
+            {
+                if let Some(previous) = &self.latest_dashboard {
+                    reusable.extend(previous.providers.iter().filter(|view| {
+                        view.enabled
+                            && input_generations
+                                .get(&view.provider)
+                                .is_some_and(|generation| {
+                                    self.data_generations.get(&view.provider) == Some(generation)
+                                })
+                    }));
+                }
+            }
             let projection = project_dashboard(
                 &self.ledger,
                 &self.pricing,
@@ -271,20 +314,31 @@ impl QuotaEngine {
                 &self.diagnostics,
                 self.revision.saturating_add(1),
                 now_ms,
+                &reusable,
             )?;
             projection.persist_archives(&mut self.ledger)?;
             self.data_generations = input_generations;
-            self.next_rolling_expiry_ms = projection.next_rolling_expiry_ms;
+            self.next_rolling_expiry_ms = if reusable.is_empty() {
+                self.last_full_projection_ms = Some(now_ms);
+                projection.next_rolling_expiry_ms
+            } else {
+                self.next_rolling_expiry_ms
+                    .into_iter()
+                    .chain(projection.next_rolling_expiry_ms)
+                    .chain(
+                        self.last_full_projection_ms
+                            .map(|t| t + OFFLINE_BUDGET_REFRESH_MS),
+                    )
+                    .min()
+            };
             let mut vm = projection.dashboard;
             vm.pricing_revision = self.pricing_revision;
             vm.pricing_warning.clone_from(&self.pricing_warning);
             let pill = projection.pill;
-            let alerts = self.install_snapshot(&vm, &pill, &scopes);
-            Ok((true, vm, pill, alerts))
+            let alerts = self.install_snapshot(vm, pill, &scopes);
+            Ok((true, alerts))
         } else {
-            let vm = self.latest_dashboard.clone().expect("populated");
-            let pill = self.latest_pill.clone().expect("populated");
-            Ok((false, vm, pill, Vec::new()))
+            Ok((false, Vec::new()))
         }
     }
 
@@ -316,15 +370,17 @@ impl QuotaEngine {
 
     fn install_snapshot(
         &mut self,
-        vm: &DashboardViewModel,
-        pill: &PillSnapshot,
+        vm: DashboardViewModel,
+        pill: PillSnapshot,
         scopes: &HashMap<ProviderId, String>,
     ) -> Vec<AlertEvent> {
         self.revision = vm.revision;
-        self.latest_dashboard = Some(vm.clone());
-        self.latest_pill = Some(pill.clone());
-        self.alert_engine
-            .evaluate_scoped(vm, &self.config.alerts, scopes)
+        let alerts = self
+            .alert_engine
+            .evaluate_scoped(&vm, &self.config.alerts, scopes);
+        self.latest_dashboard = Some(Arc::new(vm));
+        self.latest_pill = Some(Arc::new(pill));
+        alerts
     }
 }
 
@@ -463,6 +519,7 @@ impl WatchSchedule {
 
 #[derive(Clone)]
 struct Updates {
+    deferred_logs_ms: Arc<AtomicI64>,
     dashboard: broadcast::Sender<DashboardViewModel>,
     pill: broadcast::Sender<PillSnapshot>,
     published: watch::Sender<Option<Arc<PublishedSnapshots>>>,
@@ -470,35 +527,47 @@ struct Updates {
 }
 
 pub struct PublishedSnapshots {
-    pub dashboard: DashboardViewModel,
-    pub pill: PillSnapshot,
+    pub dashboard: Arc<DashboardViewModel>,
+    pub pill: Arc<PillSnapshot>,
     next_rolling_expiry_ms: Option<i64>,
 }
 
 impl Updates {
     fn refresh(&self, engine: &mut QuotaEngine, force: bool, now_ms: i64) -> Result<bool> {
-        let (changed, vm, pill, alerts) = engine.refresh_once_at(force, now_ms)?;
+        let (changed, alerts) = engine.refresh_inner(force, now_ms, true)?;
+        let deadline = engine
+            .codex_provider
+            .deferred_logs_ms
+            .filter(|_| engine.config.codex.enabled)
+            .unwrap_or(i64::MAX);
+        self.deferred_logs_ms.store(deadline, Ordering::Relaxed);
         if changed {
-            self.publish(vm, pill, engine.next_rolling_expiry_ms);
+            self.publish(engine);
             self.deliver_alerts(engine, alerts);
         }
         Ok(changed)
     }
 
-    fn publish(
-        &self,
-        dashboard: DashboardViewModel,
-        pill: PillSnapshot,
-        next_rolling_expiry_ms: Option<i64>,
-    ) {
+    fn publish(&self, engine: &QuotaEngine) {
+        let dashboard = engine
+            .latest_dashboard
+            .as_ref()
+            .expect("refreshed dashboard");
+        let pill = engine.latest_pill.as_ref().expect("refreshed pill");
         self.published
             .send_replace(Some(Arc::new(PublishedSnapshots {
-                dashboard: dashboard.clone(),
-                pill: pill.clone(),
-                next_rolling_expiry_ms,
+                dashboard: Arc::clone(dashboard),
+                pill: Arc::clone(pill),
+                next_rolling_expiry_ms: engine.next_rolling_expiry_ms,
             })));
-        let _ = self.dashboard.send(dashboard);
-        let _ = self.pill.send(pill);
+        // Native GPUI and WebUI share the watch snapshot. Only legacy broadcast
+        // clients need owned copies.
+        if self.dashboard.receiver_count() > 0 {
+            let _ = self.dashboard.send((**dashboard).clone());
+        }
+        if self.pill.receiver_count() > 0 {
+            let _ = self.pill.send((**pill).clone());
+        }
     }
 
     fn deliver_alerts(&self, engine: &mut QuotaEngine, alerts: Vec<AlertEvent>) {
@@ -542,6 +611,7 @@ impl WatchHub {
         let (published, _) = watch::channel(None);
         let (alerts, alert_rx) = mpsc::unbounded_channel();
         let updates = Updates {
+            deferred_logs_ms: Arc::new(AtomicI64::new(i64::MAX)),
             dashboard,
             pill,
             published,
@@ -707,9 +777,11 @@ impl WatchHub {
                     diagnostics,
                     revision,
                     now,
+                    &[],
                 )?;
                 Ok((inputs, pricing, warning, projection))
             })?;
+        engine.last_full_projection_ms = None;
         engine.next_rolling_expiry_ms = projection.next_rolling_expiry_ms;
         let mut dashboard = projection.dashboard;
         let pill = projection.pill;
@@ -719,9 +791,8 @@ impl WatchHub {
         engine.pricing_warning = warning;
         engine.pricing_revision += 1;
         dashboard.pricing_revision = engine.pricing_revision;
-        let alerts = engine.install_snapshot(&dashboard, &pill, &scopes);
-        self.updates
-            .publish(dashboard.clone(), pill, engine.next_rolling_expiry_ms);
+        let alerts = engine.install_snapshot(dashboard.clone(), pill, &scopes);
+        self.updates.publish(&engine);
         self.updates.deliver_alerts(&mut engine, alerts);
         // Persist the recalculated archive and collect any new source events after commit.
         self.trigger_force_refresh();
@@ -756,13 +827,20 @@ impl WatchHub {
         let _ = self.force_tx.try_send(());
     }
 
+    pub fn refresh_published(&self) -> Result<()> {
+        let mut engine = self.lock_engine()?;
+        self.updates
+            .refresh(&mut engine, true, Utc::now().timestamp_millis())?;
+        Ok(())
+    }
+
     pub fn force_refresh(&self) -> Result<DashboardViewModel> {
         let mut engine = self.lock_engine()?;
         self.updates
             .refresh(&mut engine, true, Utc::now().timestamp_millis())?;
         Ok(engine
             .latest_dashboard
-            .as_ref()
+            .as_deref()
             .expect("refreshed dashboard")
             .clone())
     }
@@ -786,7 +864,7 @@ impl WatchHub {
         self.ensure_fresh(&mut engine)?;
         Ok(engine
             .latest_dashboard
-            .as_ref()
+            .as_deref()
             .expect("populated dashboard")
             .clone())
     }
@@ -813,7 +891,11 @@ impl WatchHub {
     pub fn current_pill(&self) -> Result<PillSnapshot> {
         let mut engine = self.lock_engine()?;
         self.ensure_fresh(&mut engine)?;
-        Ok(engine.latest_pill.as_ref().expect("populated pill").clone())
+        Ok(engine
+            .latest_pill
+            .as_deref()
+            .expect("populated pill")
+            .clone())
     }
 }
 
@@ -882,6 +964,7 @@ async fn watch_sources(
                     continue;
                 }
                 let due = now >= idle_deadline
+                    || Utc::now().timestamp_millis() >= updates.deferred_logs_ms.load(Ordering::Relaxed)
                     || debounce_deadline.is_some_and(|deadline| now >= deadline)
                     || updates.published.borrow().as_ref().is_some_and(|snapshot| {
                         let now_ms = Utc::now().timestamp_millis();
@@ -929,6 +1012,41 @@ pub fn default_config_location() -> PathBuf {
 mod tests {
     use super::*;
     use crate::pricing::{apply_fetched_pricing_toml, build_pricing_diff_report_with_existing};
+
+    #[tokio::test]
+    async fn native_snapshots_share_data_and_reuse_unchanged_publications() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.codex.enabled = false;
+        config.antigravity.enabled = false;
+        let engine = QuotaEngine::new(
+            config,
+            dir.path().join("config.toml"),
+            dir.path().join("pricing.toml"),
+            Ledger::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        let hub = WatchHub::start(engine).unwrap();
+        let initial = hub.published().unwrap();
+        {
+            let mut engine = hub.lock_engine().unwrap();
+            assert!(Arc::ptr_eq(
+                engine.latest_dashboard.as_ref().unwrap(),
+                &initial.dashboard
+            ));
+            assert!(Arc::ptr_eq(
+                engine.latest_pill.as_ref().unwrap(),
+                &initial.pill
+            ));
+            assert!(!hub
+                .updates
+                .refresh(&mut engine, false, initial.dashboard.generated_at_ms)
+                .unwrap());
+        }
+        assert!(Arc::ptr_eq(&initial, &hub.published().unwrap()));
+        hub.refresh_published().unwrap();
+        assert!(hub.published().unwrap().dashboard.revision > initial.dashboard.revision);
+    }
 
     #[tokio::test]
     async fn saving_pill_coordinates_preserves_external_config_edits() {

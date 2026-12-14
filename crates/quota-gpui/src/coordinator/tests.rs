@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use super::windows::window_scale;
 use super::*;
 use crate::{
     assets::{self, EmbeddedAssets},
@@ -449,6 +451,8 @@ async fn exercise_panel(
             view.set_tab(PanelTab::Settings, cx);
             view.toggle_select("set-currency", cx);
             view.draft.currency = CurrencyMode::Cny;
+            view.draft.desktop.window_cache.panel_seconds = 15;
+            view.draft.desktop.window_cache.popover_seconds = 0;
             view.prefill_pricing_override("smoke-model", 1.0, 0.2, 3.0, cx);
             view.submit_pricing_override(cx);
         })
@@ -458,8 +462,12 @@ async fn exercise_panel(
         .await;
     let focus_ok = panel
         .update(cx, |view, window, cx| {
-            let first = view.settings_inputs.usd_to_cny.read(cx).focus_handle(cx);
-            let second = view.settings_inputs.global_hotkey.read(cx).focus_handle(cx);
+            let first = view.settings_inputs().usd_to_cny.read(cx).focus_handle(cx);
+            let second = view
+                .settings_inputs()
+                .global_hotkey
+                .read(cx)
+                .focus_handle(cx);
             window.focus(&first);
             window.focus_next();
             let advanced = second.is_focused(window);
@@ -534,7 +542,7 @@ async fn exercise_panel(
     }
     panel
         .update(cx, |view, _, cx| {
-            view.settings_inputs
+            view.settings_inputs()
                 .web_port
                 .update(cx, |input, cx| input.set_value("37821", cx));
             view.submit_settings_save(cx);
@@ -613,7 +621,7 @@ async fn exercise_panel(
 #[cfg(windows)]
 async fn exercise_taskbar_order(
     cx: &mut AsyncApp,
-    pill: WindowHandle<crate::views::pill::PillView>,
+    pill: gpui::WindowHandle<crate::views::pill::PillView>,
     store: &Entity<QuotaStore>,
 ) -> bool {
     use windows_sys::Win32::Foundation::POINT;
@@ -684,7 +692,7 @@ async fn exercise_taskbar_order(
 #[ignore = "requires Windows desktop GPU session (single Application per process)"]
 fn gpui_windows_lifecycle_smoke() {
     use crate::views::{pill::PillView, popover::PopoverView};
-    use crate::win32::{PILL_HEIGHT, PILL_WIDTH_QUOTA};
+    use crate::win32::{PILL_HEIGHT, PILL_WIDTH_QUOTA, POPOVER_WIDTH};
     use gpui::Application;
     use quota_core::model::{CurrencyMode, ProviderId, UsageEvent, WeeklyCycleRecord};
     use quota_core::providers::{codex::CodexProvider, QuotaProvider};
@@ -700,6 +708,7 @@ fn gpui_windows_lifecycle_smoke() {
     cfg.codex.codex_home = Some(dir.path().join("codex"));
     cfg.desktop.global_hotkey.clear();
     cfg.desktop.pill_hide_fullscreen = false;
+    cfg.desktop.window_cache.popover_seconds = -1;
     cfg.desktop.pill_hover_popover = false;
     cfg.web_server.enabled = true;
     cfg.web_server.port = 0;
@@ -778,11 +787,10 @@ fn gpui_windows_lifecycle_smoke() {
                 .into_iter()
                 .find_map(|w| w.downcast::<PillView>())
                 .unwrap();
-            let popover = cx
+            assert!(cx
                 .windows()
                 .into_iter()
-                .find_map(|w| w.downcast::<PopoverView>())
-                .unwrap();
+                .all(|w| w.downcast::<PopoverView>().is_none()));
             let commands = store.read(cx).tx.clone();
             commands
                 .send(HostCommand::TogglePopover {
@@ -817,6 +825,14 @@ fn gpui_windows_lifecycle_smoke() {
                     (rect, width, height, matches)
                 };
                 let pill_bounds = bounds(cx, pill.into());
+                let popover = cx
+                    .update(|cx| {
+                        cx.windows()
+                            .into_iter()
+                            .find_map(|w| w.downcast::<PopoverView>())
+                    })
+                    .unwrap()
+                    .unwrap();
                 let popover = bounds(cx, popover.into());
                 let taskbar_ok = exercise_taskbar_order(cx, pill, &store).await;
 
@@ -828,8 +844,36 @@ fn gpui_windows_lifecycle_smoke() {
                 let panel_opened = cx
                     .read_entity(&store, |s, _| s.main_panel_visible && !s.popover_visible)
                     .unwrap();
+                let has_popover = |cx: &mut AsyncApp| {
+                    cx.update(|cx| {
+                        cx.windows()
+                            .into_iter()
+                            .any(|w| w.downcast::<PopoverView>().is_some())
+                    })
+                    .unwrap()
+                };
+                // "Never" must retain the hidden window, even past all finite delays.
+                commands.send(HostCommand::ExpireHiddenWindows).unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let retained = has_popover(cx);
                 let panel_ok =
                     exercise_panel(cx, &store, &commands, &lock, &panel_config_path).await;
+                // The saved delay changes from "never" to zero while quick view is hidden.
+                let applied = !has_popover(cx);
+                commands
+                    .send(HostCommand::TogglePopover {
+                        anchor: None,
+                        toggle: false,
+                        activate: false,
+                    })
+                    .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let reopened = has_popover(cx);
+                commands.send(HostCommand::HidePopover).unwrap();
                 commands.send(HostCommand::HideMainPanel).unwrap();
                 cx.background_executor()
                     .timer(Duration::from_millis(120))
@@ -838,6 +882,44 @@ fn gpui_windows_lifecycle_smoke() {
                     .read_entity(&store, |s, _| !s.main_panel_visible)
                     .unwrap();
 
+                let find_panel = |cx: &mut AsyncApp| {
+                    cx.update(|cx| {
+                        cx.windows()
+                            .into_iter()
+                            .find_map(|w| w.downcast::<MainPanelView>())
+                    })
+                    .unwrap()
+                };
+                let immediate = reopened && !has_popover(cx);
+                let original = find_panel(cx).unwrap();
+                commands.send(HostCommand::OpenMainPanel).unwrap();
+                commands.send(HostCommand::ExpireHiddenWindows).unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let warm = find_panel(cx) == Some(original);
+                commands.send(HostCommand::HideMainPanel).unwrap();
+                commands.send(HostCommand::ExpireHiddenWindows).unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let released = find_panel(cx).is_none();
+                commands.send(HostCommand::OpenMainPanel).unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(320))
+                    .await;
+                let restored = find_panel(cx).is_some_and(|handle| {
+                    handle != original
+                        && handle
+                            .read_with(cx, |view, cx| {
+                                view.active_tab == crate::views::panel::PanelTab::Settings
+                                    && view.is_draft_dirty(cx)
+                                    && !view.draft.desktop.pill_auto_dock
+                            })
+                            .unwrap_or(false)
+                });
+                println!("CACHE warm={warm} released={released} restored={restored} retained={retained} applied={applied} immediate={immediate}");
+                let panel_ok = panel_ok && warm && released && restored && retained && applied && immediate;
                 report
                     .send((
                         ready,
@@ -881,6 +963,8 @@ fn gpui_windows_lifecycle_smoke() {
     assert!(saved.desktop.pill_hover_popover);
     assert_eq!(saved.desktop.pill_mode, "quota-tps");
     assert_eq!(saved.currency, CurrencyMode::Cny);
+    assert_eq!(saved.desktop.window_cache.panel_seconds, 15);
+    assert_eq!(saved.desktop.window_cache.popover_seconds, 0);
     assert!(!saved.pricing.overrides.contains_key("smoke-model"));
     assert!(quit_at.elapsed() >= Duration::from_millis(780));
     assert!(quit_at.elapsed() < Duration::from_secs(3));

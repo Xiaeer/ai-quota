@@ -1561,13 +1561,14 @@ struct LogsDbCursor {
     max_id: i64,
     #[serde(default)]
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_threads: BTreeSet<String>,
 }
 
 struct Logs2QuotaResult {
     snapshots: Vec<QuotaSnapshot>,
     checkpoint: Option<ScanCheckpoint>,
     warning: Option<String>,
-    db_changed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1589,7 +1590,6 @@ fn read_structured_quota_from_conn(
                     snapshots: Vec::new(),
                     checkpoint: None, // NEVER advance cursor on query error
                     warning: Some(format!("无法读取 logs_2.sqlite 表结构：{e}")),
-                    db_changed: false,
                 };
             }
         };
@@ -1604,6 +1604,7 @@ fn read_structured_quota_from_conn(
         parser_state_json: serde_json::to_string(&LogsDbCursor {
             max_id: id,
             fingerprint: fingerprint.to_string(),
+            pending_threads: BTreeSet::new(),
         })
         .ok(),
         updated_at_ms: now_ms,
@@ -1615,7 +1616,6 @@ fn read_structured_quota_from_conn(
                 snapshots: Vec::new(),
                 checkpoint: Some(make_cp(max_id)),
                 warning: None,
-                db_changed: false,
             };
         }
         Some(c) if max_id > c.max_id => {
@@ -1633,7 +1633,6 @@ fn read_structured_quota_from_conn(
                         snapshots: Vec::new(),
                         checkpoint: Some(make_cp(max_id)),
                         warning: None,
-                        db_changed: true,
                     };
                 }
                 Ok(Some(_)) => (false, c.max_id),
@@ -1642,7 +1641,6 @@ fn read_structured_quota_from_conn(
                         snapshots: Vec::new(),
                         checkpoint: None, // Do NOT advance max_id on error!
                         warning: Some(format!("探测 logs_2.sqlite 增量额度失败：{e}")),
-                        db_changed: false,
                     };
                 }
             }
@@ -1735,18 +1733,55 @@ fn read_structured_quota_from_conn(
             snapshots,
             checkpoint: Some(make_cp(max_id)),
             warning: None,
-            db_changed: true,
         },
         Err(e) => Logs2QuotaResult {
             snapshots: Vec::new(),
             checkpoint: None, // Never advance cursor on error!
             warning: Some(format!("查询 logs_2.sqlite 结构化额度失败：{e}")),
-            db_changed: false,
         },
     }
 }
 
-fn enrich_http_response_timings_from_conn(conn: &Connection, events: &mut [UsageEvent]) -> usize {
+/// A missing cursor, rotation, or an in-place edit needs the conservative path.
+/// For appends only HTTP rows above the last committed id can add matches.
+fn changed_http_threads(
+    conn: &Connection,
+    previous: Option<&LogsDbCursor>,
+    checkpoint: Option<&ScanCheckpoint>,
+    unchanged: bool,
+    new_threads: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    let previous = previous?;
+    let max_id = checkpoint?.line_number as i64;
+    if max_id < previous.max_id || (max_id == previous.max_id && !unchanged) {
+        return None;
+    }
+    let mut threads = new_threads.clone();
+    threads.extend(previous.pending_threads.iter().cloned());
+    if max_id > previous.max_id {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT thread_id FROM logs WHERE id > ?1 AND id <= ?2
+             AND target = 'codex_http_client::client' AND thread_id IS NOT NULL",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![previous.max_id, max_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .ok()?;
+        for row in rows {
+            threads.insert(row.ok()?);
+        }
+    }
+    Some(threads)
+}
+
+fn enrich_http_response_timings_from_conn(
+    conn: &Connection,
+    events: &mut [UsageEvent],
+    mut occupied: HashSet<(String, i64)>,
+) -> usize {
     let mut thread_ranges: HashMap<String, (i64, i64)> = HashMap::new();
     for ev in events.iter() {
         if ev.response_received_at_ms.is_some() {
@@ -1820,14 +1855,11 @@ fn enrich_http_response_timings_from_conn(conn: &Connection, events: &mut [Usage
         responses_by_thread.insert(tid, parsed);
     }
 
-    let occupied: HashSet<String> = events
-        .iter()
-        .filter_map(|ev| {
-            let rms = ev.response_received_at_ms?;
-            let tid = thread_id_from_path(&ev.source_path)?;
-            Some(format!("{tid}:{rms}"))
-        })
-        .collect();
+    occupied.extend(events.iter().filter_map(|event| {
+        event
+            .response_received_at_ms
+            .map(|ms| (event.session_id.clone(), ms))
+    }));
 
     let mut match_counts: HashMap<i64, usize> = HashMap::new();
     let mut assigned: Vec<Option<(i64, i64)>> = vec![None; events.len()];
@@ -1857,11 +1889,7 @@ fn enrich_http_response_timings_from_conn(conn: &Connection, events: &mut [Usage
         if matching.len() == 1 {
             let (rid, rms) = matching[0];
             assigned[idx] = Some((rid, rms));
-            let inc = if occupied.contains(&format!("{tid}:{rms}")) {
-                2
-            } else {
-                1
-            };
+            let inc = if occupied.contains(&(tid, rms)) { 2 } else { 1 };
             *match_counts.entry(rid).or_insert(0) += inc;
         }
     }
@@ -1914,7 +1942,10 @@ fn extract_kv_field(prefix: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 type PreScanHook = Box<dyn FnMut(&Path) + Send>;
 
+const LOGS_COPY_INTERVAL_MS: i64 = 30_000;
+
 pub struct CodexProvider {
+    pub(crate) deferred_logs_ms: Option<i64>,
     codex_home: PathBuf,
     scope: String,
     file_recheck: FileRecheck,
@@ -1938,6 +1969,7 @@ impl CodexProvider {
             codex_home,
             scope,
             file_recheck: FileRecheck::default(),
+            deferred_logs_ms: None,
             #[cfg(test)]
             pre_scan_hook: None,
             #[cfg(test)]
@@ -1974,7 +2006,15 @@ impl QuotaProvider for CodexProvider {
         ledger: &mut Ledger,
         now_ms: i64,
     ) -> Result<ProviderScanOutput> {
-        collect_with_retry(|| self.collect_once(ledger, now_ms, false))
+        collect_with_retry(|| self.collect_once(ledger, now_ms, false, false))
+    }
+
+    fn collect_automatic(
+        &mut self,
+        ledger: &mut Ledger,
+        now_ms: i64,
+    ) -> Result<ProviderScanOutput> {
+        collect_with_retry(|| self.collect_once(ledger, now_ms, false, true))
     }
 
     fn verify_and_collect(
@@ -1982,7 +2022,7 @@ impl QuotaProvider for CodexProvider {
         ledger: &mut Ledger,
         now_ms: i64,
     ) -> Result<ProviderScanOutput> {
-        collect_with_retry(|| self.collect_once(ledger, now_ms, true))
+        collect_with_retry(|| self.collect_once(ledger, now_ms, true, false))
     }
 }
 
@@ -1992,9 +2032,11 @@ impl CodexProvider {
         ledger: &mut Ledger,
         now_ms: i64,
         verify_unchanged: bool,
+        automatic: bool,
     ) -> Result<Option<ProviderScanOutput>> {
         let mut out = ProviderScanOutput::default();
         if !self.codex_home.exists() {
+            self.deferred_logs_ms = None;
             return Ok(Some(out));
         }
 
@@ -2154,6 +2196,7 @@ impl CodexProvider {
         }
 
         // 2. Zero-write isolated temp copy of `logs_2.sqlite` (for both quota & late HTTP timing backfill)
+        let mut deferred_logs_ms = None;
         let db_path = self.codex_home.join("logs_2.sqlite");
         if let Some(fp) = logs2_fingerprint(&db_path) {
             let meta = fs::symlink_metadata(&db_path)?;
@@ -2175,13 +2218,34 @@ impl CodexProvider {
                 .as_ref()
                 .is_some_and(|c| !c.fingerprint.is_empty() && c.fingerprint == fp);
 
-            let has_new_timing_candidates = batch.events.iter().any(|e| {
-                e.duration_ms.is_some()
-                    && e.response_end_ms.is_some()
-                    && e.response_received_at_ms.is_none()
-            });
-
-            if !fp_unchanged || has_new_timing_candidates {
+            let new_threads: BTreeSet<_> = batch
+                .events
+                .iter()
+                .filter(|e| {
+                    e.duration_ms.is_some()
+                        && e.response_end_ms.is_some()
+                        && e.response_received_at_ms.is_none()
+                })
+                .map(|e| e.session_id.clone())
+                .collect();
+            // Anchor the deadline to the last committed copy, never to the latest
+            // notification. A busy WAL cannot keep pushing the scan into the future.
+            let needs_logs = !fp_unchanged
+                || !new_threads.is_empty()
+                || prev_cursor
+                    .as_ref()
+                    .is_some_and(|c| !c.pending_threads.is_empty());
+            let defer_until = prev_cp
+                .as_ref()
+                .filter(|cp| {
+                    automatic && needs_logs && prev_cursor.is_some() && cp.updated_at_ms <= now_ms
+                })
+                .map(|cp| cp.updated_at_ms.saturating_add(LOGS_COPY_INTERVAL_MS))
+                .filter(|deadline| *deadline > now_ms);
+            let mut logs_committed = false;
+            if let Some(deadline) = defer_until {
+                deferred_logs_ms = Some(deadline);
+            } else if needs_logs {
                 match open_logs_sqlite_isolated_copy(&db_path) {
                     Ok(Some(temp_db)) => {
                         let qres = read_structured_quota_from_conn(
@@ -2198,57 +2262,40 @@ impl CodexProvider {
                             out.diagnostics.warnings.push(w);
                         }
                         batch.snapshots.extend(qres.snapshots);
+                        let affected = changed_http_threads(
+                            temp_db.conn(),
+                            prev_cursor.as_ref(),
+                            qres.checkpoint.as_ref(),
+                            fp_unchanged,
+                            &new_threads,
+                        );
                         if let Some(cp) = qres.checkpoint {
+                            logs_committed = true;
                             batch.checkpoints.push(cp);
                         }
 
-                        // Backfill HTTP response timings for BOTH newly scanned events AND
-                        // previously persisted events whose `/responses` row arrived later in logs_2.sqlite!
-                        let mut timing_pool: Vec<UsageEvent> = Vec::new();
-                        let mut hist_had_received: Vec<bool> = Vec::new();
-                        let new_ids: HashSet<String> =
-                            batch.events.iter().map(|e| e.id.clone()).collect();
-                        if qres.db_changed || !fp_unchanged {
-                            let existing_events = ledger.load_usage_events_scoped(
-                                Some(ProviderId::Codex),
-                                Some(&self.scope),
-                                None,
-                            )?;
-                            let replaced_set: HashSet<&str> =
-                                batch.replaced_paths.iter().map(String::as_str).collect();
-                            for ev in existing_events {
-                                if !new_ids.contains(&ev.id)
-                                    && !replaced_set.contains(ev.source_path.as_str())
-                                    && ev.duration_ms.is_some()
-                                    && ev.response_end_ms.is_some()
-                                {
-                                    hist_had_received.push(ev.response_received_at_ms.is_some());
-                                    timing_pool.push(ev);
-                                }
-                            }
-                        }
-                        let hist_count = timing_pool.len();
-                        timing_pool.append(&mut batch.events);
-
-                        if !timing_pool.is_empty() {
-                            enrich_http_response_timings_from_conn(
-                                temp_db.conn(),
-                                &mut timing_pool,
-                            );
-                            let mut backfilled_hist: Vec<UsageEvent> = Vec::new();
-                            for (idx, ev) in timing_pool.into_iter().enumerate() {
-                                if idx < hist_count {
-                                    if !hist_had_received[idx]
-                                        && ev.response_received_at_ms.is_some()
-                                    {
-                                        backfilled_hist.push(ev);
-                                    }
-                                } else {
-                                    batch.events.push(ev);
-                                }
-                            }
-                            batch.events.extend(backfilled_hist);
-                        }
+                        let mut occupied = HashSet::new();
+                        let mut pending = ledger.codex_timing_events(
+                            &self.scope,
+                            affected.as_ref(),
+                            &batch.events.iter().map(|e| e.id.as_str()).collect(),
+                            &batch.replaced_paths.iter().map(String::as_str).collect(),
+                            &mut occupied,
+                        )?;
+                        // Match old and new candidates together to reject ambiguous responses.
+                        let history_len = pending.len();
+                        pending.append(&mut batch.events);
+                        enrich_http_response_timings_from_conn(
+                            temp_db.conn(),
+                            &mut pending,
+                            occupied,
+                        );
+                        batch.events.extend(pending.drain(history_len..));
+                        batch.events.extend(
+                            pending
+                                .into_iter()
+                                .filter(|e| e.response_received_at_ms.is_some()),
+                        );
                         drop(temp_db);
                     }
                     Ok(None) => {}
@@ -2256,6 +2303,20 @@ impl CodexProvider {
                         out.diagnostics
                             .warnings
                             .push(format!("无法只读复制 logs_2.sqlite：{e}"));
+                    }
+                }
+            }
+            // Also preserve candidates across a failed isolated copy. A later
+            // append in a different session may be the only retry notification.
+            if !logs_committed && !new_threads.is_empty() {
+                // A rollout can arrive after its log. Commit pending thread ids
+                // alongside the rollout without advancing the log cursor or time.
+                if let (Some(mut cp), Some(mut cursor)) = (prev_cp, prev_cursor) {
+                    let old_len = cursor.pending_threads.len();
+                    cursor.pending_threads.extend(new_threads);
+                    if cursor.pending_threads.len() != old_len {
+                        cp.parser_state_json = Some(serde_json::to_string(&cursor)?);
+                        batch.checkpoints.push(cp);
                     }
                 }
             }
@@ -2268,6 +2329,7 @@ impl CodexProvider {
         let Some((ev_changed, snap_changed)) = batch.commit(ledger, scope, generation)? else {
             return Ok(None);
         };
+        self.deferred_logs_ms = deferred_logs_ms;
         out.changed = ev_changed > 0 || snap_changed > 0;
         out.events = batch.events;
         out.snapshots = batch.snapshots;
@@ -2470,6 +2532,17 @@ mod tests {
     use super::*;
     use std::time::{Duration as StdDuration, SystemTime};
     use tempfile::tempdir;
+
+    #[test]
+    fn missing_home_cancels_deferred_log_scan() {
+        let temp = tempdir().unwrap();
+        let mut provider = CodexProvider::with_home(temp.path().join("missing"));
+        provider.deferred_logs_ms = Some(30_000);
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let out = provider.collect_automatic(&mut ledger, 30_000).unwrap();
+        assert!(!out.changed);
+        assert_eq!(provider.deferred_logs_ms, None);
+    }
 
     #[test]
     fn stale_replacement_cannot_overwrite_a_newer_commit_from_another_connection() {

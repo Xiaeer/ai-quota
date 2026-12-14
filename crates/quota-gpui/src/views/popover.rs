@@ -55,10 +55,26 @@ pub struct PopoverView {
 }
 
 impl PopoverView {
-    pub fn new(store: Entity<QuotaStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+    pub fn new(store: Entity<QuotaStore>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, |_, store, cx| {
+            if store.read(cx).popover_visible {
+                cx.notify();
+            }
+        })
+        .detach();
         let focus_handle = cx.focus_handle();
-        let focus_for_act = focus_handle.clone();
+        Self {
+            store,
+            focus_handle,
+            provider_ui: HashMap::new(),
+            last_window_hovered: false,
+            heights: Rc::new(PopoverSectionHeights::default()),
+        }
+    }
+
+    pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_window_hovered = false;
+        let focus_for_act = self.focus_handle.clone();
         cx.observe_window_activation(window, move |this, window, cx| {
             let active = window.is_window_active();
             if active {
@@ -75,13 +91,6 @@ impl PopoverView {
             }
         })
         .detach();
-        Self {
-            store,
-            focus_handle,
-            provider_ui: HashMap::new(),
-            last_window_hovered: false,
-            heights: Rc::new(PopoverSectionHeights::default()),
-        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -184,7 +193,9 @@ impl Render for PopoverView {
             .or_else(|| store.web_error.clone())
             .or_else(|| store.last_error.clone());
         let snapshot = store.snapshot.clone();
-        let vm = snapshot.as_ref().map(|snapshot| &snapshot.dashboard);
+        let vm = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.dashboard.as_ref());
         let now_ms = Utc::now().timestamp_millis();
         let store_for_focus = self.store.clone();
         let store_for_refresh = self.store.clone();

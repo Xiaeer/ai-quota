@@ -164,6 +164,7 @@ fn build_readonly_router(state: WebState, port: u16) -> Router {
         .route("/api/v1/snapshot", get(api_snapshot))
         .route("/api/v1/session-requests", get(api_session_requests))
         .route("/api/v1/pill", get(api_pill))
+        .route("/api/v1/window-cache", get(api_window_cache))
         .route("/api/v1/events", get(api_events))
         .route("/", get(serve_index))
         .route("/{*path}", get(serve_static))
@@ -240,6 +241,14 @@ async fn api_session_requests(
             eprintln!("无法读取请求明细: {err:#}");
             (StatusCode::SERVICE_UNAVAILABLE, "本地请求明细暂不可用").into_response()
         }
+    }
+}
+
+// Expose only the two displayable delays, never the full desktop configuration.
+async fn api_window_cache(State(state): State<WebState>) -> Response {
+    match tokio::task::spawn_blocking(move || state.hub.config()).await {
+        Ok(Ok(config)) => Json(config.desktop.window_cache).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -379,6 +388,7 @@ mod tests {
             "/",
             "/api/v1/snapshot",
             "/api/v1/pill",
+            "/api/v1/window-cache",
             "/api/v1/events",
             session_route,
         ] {
@@ -402,6 +412,7 @@ mod tests {
             "/",
             "/api/v1/snapshot",
             "/api/v1/pill",
+            "/api/v1/window-cache",
             "/api/v1/events",
             session_route,
         ] {
@@ -453,6 +464,21 @@ mod tests {
                 StatusCode::NOT_FOUND
             );
         }
+
+        let mut app_config = hub.config().unwrap();
+        app_config.desktop.window_cache.panel_seconds = 0;
+        app_config.desktop.window_cache.popover_seconds = -1;
+        hub.reload_config(app_config).unwrap();
+        let delays = client
+            .get(format!("{base}/api/v1/window-cache"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(delays.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&delays.bytes().await.unwrap()).unwrap(),
+            serde_json::json!({"panelSeconds": 0, "popoverSeconds": -1})
+        );
 
         let mut events = client
             .get(format!("{base}/api/v1/events"))

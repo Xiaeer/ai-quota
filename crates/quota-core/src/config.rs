@@ -210,6 +210,7 @@ pub struct DesktopConfig {
     pub pill_hover_popover: bool,
     pub pill_idle_opacity: f64,
     pub pill_hide_fullscreen: bool,
+    pub window_cache: WindowCacheConfig,
     pub pill_x: Option<i32>,
     pub pill_y: Option<i32>,
     pub global_hotkey: String,
@@ -226,6 +227,7 @@ impl Default for DesktopConfig {
             pill_hover_popover: true,
             pill_idle_opacity: 0.72,
             pill_hide_fullscreen: true,
+            window_cache: WindowCacheConfig::default(),
             pill_x: None,
             pill_y: None,
             global_hotkey: "Alt+Shift+Q".to_string(),
@@ -233,6 +235,29 @@ impl Default for DesktopConfig {
             theme: "dark".to_string(),
         }
     }
+}
+
+/// Window lifetimes after hiding. Zero releases immediately and -1 retains
+/// the native window until the application exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WindowCacheConfig {
+    pub panel_seconds: i32,
+    pub popover_seconds: i32,
+}
+
+impl Default for WindowCacheConfig {
+    fn default() -> Self {
+        Self {
+            panel_seconds: 60,
+            popover_seconds: 180,
+        }
+    }
+}
+
+impl WindowCacheConfig {
+    pub const PANEL_OPTIONS: [i32; 7] = [0, 15, 30, 60, 180, 300, -1];
+    pub const POPOVER_OPTIONS: [i32; 7] = [0, 30, 60, 180, 300, 600, -1];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -349,6 +374,13 @@ pub fn load_config(path: Option<&Path>) -> Result<(AppConfig, PathBuf)> {
     }
     if cfg.web_server.port == 0 {
         cfg.web_server.port = DEFAULT_WEB_PORT;
+    }
+    let cache = &mut cfg.desktop.window_cache;
+    if !WindowCacheConfig::PANEL_OPTIONS.contains(&cache.panel_seconds) {
+        cache.panel_seconds = WindowCacheConfig::default().panel_seconds;
+    }
+    if !WindowCacheConfig::POPOVER_OPTIONS.contains(&cache.popover_seconds) {
+        cache.popover_seconds = WindowCacheConfig::default().popover_seconds;
     }
     Ok((cfg, resolved))
 }
@@ -507,6 +539,13 @@ pub fn validate_config(config: &AppConfig) -> Result<()> {
     if config.web_server.port == 0 {
         return Err(anyhow!("WebUI 端口必须在 1 至 65535 之间"));
     }
+    let cache = config.desktop.window_cache;
+    if !WindowCacheConfig::PANEL_OPTIONS.contains(&cache.panel_seconds) {
+        return Err(anyhow!("主面板延迟释放时间无效"));
+    }
+    if !WindowCacheConfig::POPOVER_OPTIONS.contains(&cache.popover_seconds) {
+        return Err(anyhow!("快查延迟释放时间无效"));
+    }
     for monthly in [
         config.antigravity.custom_monthly_usd,
         config.codex.custom_monthly_usd,
@@ -576,6 +615,33 @@ fn merge_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_cache_defaults_and_persisted_options_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[desktop]\nshowPill = false\n").unwrap();
+        let (base, _) = load_config(Some(&path)).unwrap();
+        assert_eq!(base.desktop.window_cache.panel_seconds, 60);
+        assert_eq!(base.desktop.window_cache.popover_seconds, 180);
+
+        let mut edited = base.clone();
+        edited.desktop.window_cache.panel_seconds = 0;
+        edited.desktop.window_cache.popover_seconds = -1;
+        validate_config(&edited).unwrap();
+        save_config_changes(&path, &base, &edited).unwrap();
+        assert_eq!(load_config(Some(&path)).unwrap().0, edited);
+
+        edited.desktop.window_cache.panel_seconds = 600;
+        assert!(validate_config(&edited).is_err());
+        save_config(&path, &edited).unwrap();
+        let (reloaded, _) = load_config(Some(&path)).unwrap();
+        assert_eq!(reloaded.desktop.window_cache.panel_seconds, 60);
+        assert_eq!(reloaded.desktop.window_cache.popover_seconds, -1);
+        edited.desktop.window_cache.panel_seconds = 15;
+        edited.desktop.window_cache.popover_seconds = 15;
+        assert!(validate_config(&edited).is_err());
+    }
 
     #[test]
     fn validate_config_checks_fx_port_and_custom_monthly() {

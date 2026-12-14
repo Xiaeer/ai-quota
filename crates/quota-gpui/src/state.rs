@@ -24,6 +24,8 @@ pub enum HostCommand {
     ResizePopover(f32),
     OpenMainPanel,
     HideMainPanel,
+    #[cfg(test)]
+    ExpireHiddenWindows,
     SetPillHovered(bool),
     SetPopoverHovered(bool),
     StartPillDrag {

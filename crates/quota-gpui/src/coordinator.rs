@@ -2,7 +2,7 @@
 mod tests;
 mod windows;
 
-use gpui::{App, AppContext, AsyncApp, Entity, WindowHandle};
+use gpui::{App, AppContext, AsyncApp, Entity};
 use quota_core::AppConfig;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -13,12 +13,12 @@ use crate::backend::{AppEvent, Backend, PanelRpc, WebRequest};
 use crate::state::{HostCommand, Preference, QuotaStore};
 use crate::tray::TrayHost;
 use crate::views::panel::MainPanelView;
-use crate::win32::{self, ScreenRect, POPOVER_DEFAULT_HEIGHT, POPOVER_WIDTH};
+use crate::win32::{self, ScreenRect};
 use crate::{log_error, log_info};
 use windows::{
-    hide_main_panel, hide_popover, open_main_panel_window, open_pill_window, open_popover_window,
+    hide_main_panel, hide_popover, open_main_panel_window, open_pill_window,
     resize_visible_popover, resolve_popover_anchor, show_main_panel, show_popover,
-    sync_main_panel_theme, sync_pill_geometry, visible_pill_rect, window_hwnd, window_scale,
+    sync_main_panel_theme, sync_pill_geometry, visible_pill_rect, window_hwnd, WindowCache,
 };
 
 const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -91,21 +91,20 @@ pub fn run(
         }
     };
 
-    // Create both windows hidden inside `app.run` (while `AppCell` is mutably borrowed).
-    // All Win32 SetWindowPos / ShowWindow calls happen in the coordinator task outside any
-    // `AppCell` borrow so GPUI's synchronous WM_SIZE / WM_MOVE handlers always succeed.
+    // Only the pill needs a native window at startup.
     let pill_handle =
         open_pill_window(store.clone(), &initial_config, cx).expect("创建原生悬浮胶囊窗口失败");
-    let popover_handle = open_popover_window(store.clone(), cx).expect("创建原生快查弹窗窗口失败");
 
     let ui_store = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut quit_requested: Option<Instant> = None;
         let mut hover = HoverState::default();
-        let mut main_panel: Option<WindowHandle<MainPanelView>> = None;
+        let cache = initial_config.desktop.window_cache;
+        let mut main_panel = WindowCache::<MainPanelView>::new(cache.panel_seconds);
+        let mut panel_placement = None;
+        let mut quick_view = WindowCache::new(cache.popover_seconds);
         // Release GPUI borrows before synchronous Win32 resize messages.
         let pill_hwnd = window_hwnd(cx, pill_handle.into());
-        let popover_hwnd = window_hwnd(cx, popover_handle.into());
         if let Some(hwnd) = pill_hwnd {
             win32::configure_floating_window(hwnd, true);
         }
@@ -119,21 +118,6 @@ pub fn run(
                 crate::taskbar::stop_watching_foreground(hwnd as _);
             }))
         });
-        if let Some(hwnd) = popover_hwnd {
-            win32::configure_floating_window(hwnd, false);
-            win32::apply_rounded_corners(hwnd);
-            let scale = window_scale(cx, popover_handle.into());
-            let (_screen, work) = win32::monitor_bounds_for_window(Some(hwnd), None);
-            let init_rect = win32::place_popover(
-                work,
-                None,
-                None,
-                scale,
-                POPOVER_WIDTH,
-                POPOVER_DEFAULT_HEIGHT,
-            );
-            win32::set_window_rect(hwnd, init_rect, Some(false), false);
-        }
         sync_pill_geometry(
             cx,
             &pill_handle,
@@ -265,7 +249,7 @@ pub fn run(
                 }
                 Next::Event(AppEvent::FullConfigSaved { result }) => {
                     saving_full = false;
-                    let saved = cx
+                    let saved_cache = cx
                         .update_entity(&store, |s, cx| {
                             s.config_writes -= 1;
                             cx.notify();
@@ -276,7 +260,7 @@ pub fn run(
                                     if moved_during_save {
                                         backend.settings.save(&s.config);
                                     }
-                                    return false;
+                                    return None;
                                 }
                             };
                             let mut warnings = Vec::new();
@@ -331,11 +315,14 @@ pub fn run(
                             if let Some(tray_host) = &tray {
                                 tray_host.sync_menu(s);
                             }
-                            true
+                            Some(s.config.desktop.window_cache)
                         })
-                        .unwrap_or(false);
+                        .ok()
+                        .flatten();
                     moved_during_save = false;
-                    if saved {
+                    if let Some(cache) = saved_cache {
+                        main_panel.set_delay(cx, cache.panel_seconds);
+                        quick_view.set_delay(cx, cache.popover_seconds);
                         sync_pill_geometry(
                             cx,
                             &pill_handle,
@@ -343,7 +330,7 @@ pub fn run(
                             hover.pill_hovered,
                             hover.fullscreen_hidden,
                         );
-                        if let Some(panel) = &main_panel {
+                        if let Some(panel) = &main_panel.handle {
                             sync_main_panel_theme(cx, panel, &store);
                         }
                     }
@@ -471,7 +458,7 @@ pub fn run(
                             hover.popover_anchor = PopoverAnchorKind::Pill;
                             let pill_rect =
                                 visible_pill_rect(cx, &store, pill_hwnd, hover.fullscreen_hidden);
-                            show_popover(cx, &popover_handle, &store, pill_rect, pill_rect, false);
+                            show_popover(cx, &mut quick_view, &store, pill_rect, pill_rect, false);
                             hover.opened_by_hover = true;
                         }
                     }
@@ -481,13 +468,13 @@ pub fn run(
                     if gen_id == hover.close_gen && hover.close_pending {
                         hover.close_pending = false;
                         let on_pill = pill_hwnd.is_some_and(win32::cursor_in_window);
-                        let on_popover = popover_hwnd.is_some_and(win32::cursor_in_window);
+                        let on_popover = quick_view.hwnd(cx).is_some_and(win32::cursor_in_window);
                         if hover.opened_by_hover && !on_pill && !on_popover {
                             hover.pill_hovered = false;
                             hover.popover_hovered = false;
                             hover.opened_by_hover = false;
                             let _ = cx.update_entity(&store, |s, _| s.pill_hovered = false);
-                            hide_popover(cx, &popover_handle, &store);
+                            hide_popover(cx, &mut quick_view, &store);
                             sync_pill_geometry(
                                 cx,
                                 &pill_handle,
@@ -499,11 +486,14 @@ pub fn run(
                     }
                 }
                 Next::Event(AppEvent::CountdownTick) => {
+                    let now = Instant::now();
+                    main_panel.release_if_idle(cx, now);
+                    quick_view.release_if_idle(cx, now);
                     // A missing WM_MOUSELEAVE needs the same grace period as a normal exit.
                     if hover.opened_by_hover
                         && !hover.close_pending
                         && !pill_hwnd.is_some_and(win32::cursor_in_window)
-                        && !popover_hwnd.is_some_and(win32::cursor_in_window)
+                        && !quick_view.hwnd(cx).is_some_and(win32::cursor_in_window)
                     {
                         schedule_hover_close(&rt_bg, &mut hover, &backend.event_tx);
                     }
@@ -524,10 +514,10 @@ pub fn run(
                         }
                         let _ = pill_handle.update(cx, |_, _, cx| cx.notify());
                     }
-                    if popover {
-                        let _ = popover_handle.update(cx, |_, _, cx| cx.notify());
+                    if popover && let Some(handle) = quick_view.handle {
+                        let _ = handle.update(cx, |_, _, cx| cx.notify());
                     }
-                    if panel && let Some(handle) = &main_panel {
+                    if panel && let Some(handle) = &main_panel.handle {
                         let _ = handle.update(cx, |view, _, cx| {
                             if view.active_tab == crate::views::panel::PanelTab::Overview {
                                 cx.notify();
@@ -548,7 +538,7 @@ pub fn run(
                             let _ = cx.update_entity(&store, |s, _| s.pill_hovered = false);
                             if hover.opened_by_hover {
                                 hover.opened_by_hover = false;
-                                hide_popover(cx, &popover_handle, &store);
+                                hide_popover(cx, &mut quick_view, &store);
                             }
                         }
                         sync_pill_geometry(
@@ -571,7 +561,7 @@ pub fn run(
                             .read_entity(&store, |s, _| s.popover_visible)
                             .unwrap_or(false);
                         if currently_visible && toggle && !hover.opened_by_hover {
-                            hide_popover(cx, &popover_handle, &store);
+                            hide_popover(cx, &mut quick_view, &store);
                             hover.opened_by_hover = false;
                         } else {
                             let anchor_kind = match anchor {
@@ -584,7 +574,7 @@ pub fn run(
                             let effective_anchor = resolve_popover_anchor(anchor_kind, pill_rect);
                             show_popover(
                                 cx,
-                                &popover_handle,
+                                &mut quick_view,
                                 &store,
                                 effective_anchor,
                                 pill_rect,
@@ -596,7 +586,7 @@ pub fn run(
                     HostCommand::FocusPopover => {
                         hover.cancel_timers();
                         hover.opened_by_hover = false;
-                        if let Some(hwnd) = popover_hwnd {
+                        if let Some(hwnd) = quick_view.hwnd(cx) {
                             win32::focus_window(hwnd);
                         }
                     }
@@ -604,7 +594,13 @@ pub fn run(
                         hover.cancel_timers();
                         hover.opened_by_hover = false;
                         hover.popover_hovered = false;
-                        hide_popover(cx, &popover_handle, &store);
+                        hide_popover(cx, &mut quick_view, &store);
+                    }
+                    #[cfg(test)]
+                    HostCommand::ExpireHiddenWindows => {
+                        let after_timeout = Instant::now() + Duration::from_secs(3600);
+                        quick_view.release_if_idle(cx, after_timeout);
+                        main_panel.release_if_idle(cx, after_timeout);
                     }
                     HostCommand::OpenMainPanel => {
                         hover.cancel_timers();
@@ -614,12 +610,18 @@ pub fn run(
                             .read_entity(&store, |s, _| s.popover_visible)
                             .unwrap_or(false)
                         {
-                            hide_popover(cx, &popover_handle, &store);
+                            hide_popover(cx, &mut quick_view, &store);
                         }
-                        if main_panel.is_none() {
-                            match open_main_panel_window(cx, store.clone()) {
+                        let creating = main_panel.handle.is_none();
+                        if creating {
+                            match open_main_panel_window(
+                                cx,
+                                store.clone(),
+                                &mut main_panel,
+                                panel_placement,
+                            ) {
                                 Ok(handle) => {
-                                    main_panel = Some(handle);
+                                    main_panel.handle = Some(handle);
                                 }
                                 Err(err) => {
                                     log_error(&format!("创建原生主面板窗口失败: {err:#}"));
@@ -631,26 +633,30 @@ pub fn run(
                                 }
                             }
                         }
-                        if let Some(panel) = &main_panel {
-                            show_main_panel(cx, panel, &store);
-                        }
-                        let need_pricing = cx
-                            .update_entity(&store, |s, _| {
-                                if s.pricing_revision.is_none() && !s.pricing_loading {
-                                    s.pricing_loading = true;
-                                    true
+                        main_panel.shown();
+                        if let Some(panel) = &main_panel.handle {
+                            show_main_panel(
+                                cx,
+                                panel,
+                                &store,
+                                if creating {
+                                    panel_placement.take()
                                 } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                        if need_pricing {
-                            let _ = backend.rpc.send(PanelRpc::LoadEffectivePricing);
+                                    None
+                                },
+                            );
                         }
                     }
                     HostCommand::HideMainPanel => {
-                        if let Some(panel) = &main_panel {
-                            hide_main_panel(cx, panel, &store);
+                        if let Some(panel) = main_panel.handle
+                            && cx
+                                .read_entity(&store, |s, _| s.main_panel_visible)
+                                .unwrap_or(false)
+                        {
+                            panel_placement =
+                                window_hwnd(cx, panel.into()).and_then(win32::main_placement);
+                            hide_main_panel(cx, &panel, &store);
+                            main_panel.hidden(cx);
                         }
                     }
                     HostCommand::ResizePopover(height) => {
@@ -664,18 +670,12 @@ pub fn run(
                                 s.popover_visible
                             })
                             .unwrap_or(false);
-                        if popover_visible {
+                        if popover_visible && let Some(handle) = &quick_view.handle {
                             let pill_rect =
                                 visible_pill_rect(cx, &store, pill_hwnd, hover.fullscreen_hidden);
                             let effective_anchor =
                                 resolve_popover_anchor(hover.popover_anchor, pill_rect);
-                            resize_visible_popover(
-                                cx,
-                                &popover_handle,
-                                &store,
-                                effective_anchor,
-                                pill_rect,
-                            );
+                            resize_visible_popover(cx, handle, &store, effective_anchor, pill_rect);
                         }
                     }
                     HostCommand::SetPillHovered(is_hovered) => {
@@ -720,8 +720,8 @@ pub fn run(
                         let popover_visible = cx
                             .read_entity(&store, |s, _| s.popover_visible)
                             .unwrap_or(false);
-                        let actual_hovered =
-                            popover_visible && popover_hwnd.is_some_and(win32::cursor_in_window);
+                        let actual_hovered = popover_visible
+                            && quick_view.hwnd(cx).is_some_and(win32::cursor_in_window);
                         if is_hovered != actual_hovered {
                             continue;
                         }
@@ -742,7 +742,7 @@ pub fn run(
                             .read_entity(&store, |s, _| s.popover_visible)
                             .unwrap_or(false)
                         {
-                            hide_popover(cx, &popover_handle, &store);
+                            hide_popover(cx, &mut quick_view, &store);
                         }
                         win32::start_native_drag(hwnd);
                         hover.dragging = false;
@@ -801,13 +801,10 @@ pub fn run(
                             .read_entity(&store, |s, _| s.popover_visible)
                             .unwrap_or(false)
                         {
-                            hide_popover(cx, &popover_handle, &store);
+                            hide_popover(cx, &mut quick_view, &store);
                         }
-                        // Use popover_hwnd (non-WS_EX_NOACTIVATE) as the TrackPopupMenu owner
-                        // so SetForegroundWindow succeeds and clicking outside dismisses cleanly.
-                        let menu_owner = popover_hwnd.unwrap_or(hwnd);
                         if let Some(t) = &tray {
-                            t.popup_context_menu_for_hwnd(menu_owner);
+                            t.popup_pill_menu();
                         }
                         hover.menu_open = false;
                         let still_hovered = win32::sync_cursor_hover(hwnd);
@@ -892,7 +889,7 @@ pub fn run(
                             cx.notify();
                         });
                         if matches!(preference, Preference::CycleTheme)
-                            && let Some(panel) = &main_panel
+                            && let Some(panel) = &main_panel.handle
                         {
                             sync_main_panel_theme(cx, panel, &store);
                         }
@@ -900,7 +897,7 @@ pub fn run(
                             hover.cancel_timers();
                             if hover.opened_by_hover {
                                 hover.opened_by_hover = false;
-                                hide_popover(cx, &popover_handle, &store);
+                                hide_popover(cx, &mut quick_view, &store);
                             }
                         }
                         if matches!(
@@ -1089,12 +1086,12 @@ pub fn run(
                     }
                     _ => {}
                 }
-                if let Some(panel) = &main_panel
+                if let Some(panel) = &main_panel.handle
                     && let Some(hwnd) = window_hwnd(cx, (*panel).into())
                 {
                     win32::hide_main_window(hwnd);
                 }
-                if let Some(hwnd) = popover_hwnd {
+                if let Some(hwnd) = quick_view.hwnd(cx) {
                     win32::set_window_visible(hwnd, false, false);
                 }
                 if let Some(hwnd) = pill_hwnd {

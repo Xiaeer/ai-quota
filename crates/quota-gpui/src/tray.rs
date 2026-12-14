@@ -235,17 +235,18 @@ impl TrayHost {
         Ok(())
     }
 
-    pub fn popup_context_menu_for_hwnd(&self, hwnd: isize) {
+    pub fn popup_pill_menu(&self) {
         #[cfg(target_os = "windows")]
         {
             crate::win32::release_capture();
-            // SAFETY: hwnd is a valid top-level Win32 window created by GPUI.
+            // The tray owns an activatable window for its entire lifetime, even
+            // before the first quick view or after the latter was discarded.
+            let hwnd = self.tray.window_handle() as isize;
+            // SAFETY: the tray is alive for the duration of this synchronous call.
             let selected = unsafe { self.menu.show_context_menu_for_hwnd(hwnd, None) };
             crate::log_info(&format!("pill context menu finished selected={selected}"));
             crate::win32::post_null_message(hwnd);
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = hwnd;
     }
 }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
 use anyhow::Result;
@@ -9,8 +9,8 @@ use crate::forecast::{
     align_quota_cycle, compute_anti_nerf, compute_anti_throttle, compute_capacity_estimate,
     compute_quota_forecast, current_weekly_epoch_plan_tier, has_fixed_window_evidence,
     is_rolling_epoch, local_midnight_ms, resolve_weekly_window_context_with_hint,
-    select_latest_account_snapshot, split_configuration_segments, split_quota_epochs,
-    weighted_mean_tps, window_mode_hint, WindowModeHint, FIVE_HOUR_MS, ROLLING_RESET_TOLERANCE_MS,
+    select_latest_account_snapshot, split_configuration_segments, split_quota_epochs, weighted_tps,
+    window_mode_hint, WindowModeHint, FIVE_HOUR_MS, ROLLING_RESET_TOLERANCE_MS,
     SNAPSHOT_FRESHNESS_MS, WEEKLY_MS,
 };
 use crate::ledger::{normalize_plan_tier, usage_cutoff_ms, Ledger, DEFAULT_SCOPE_KEY};
@@ -205,6 +205,7 @@ pub fn build_dashboard_scoped(
         diagnostics_by_provider,
         revision,
         now_ms,
+        &[],
     )?;
     projection.persist_archives(ledger)?;
     Ok((projection.dashboard, projection.pill))
@@ -226,6 +227,7 @@ impl DashboardProjection {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_dashboard(
     ledger: &Ledger,
     pricing: &PricingCatalog,
@@ -234,6 +236,7 @@ pub(crate) fn project_dashboard(
     diagnostics_by_provider: &HashMap<ProviderId, ProviderDiagnostics>,
     revision: u64,
     now_ms: i64,
+    reusable: &[&ProviderView],
 ) -> Result<DashboardProjection> {
     let usd_to_cny = cfg.usd_to_cny;
     let mut provider_views = Vec::new();
@@ -251,6 +254,39 @@ pub(crate) fn project_dashboard(
             .filter(|_| enabled)
             .cloned()
             .unwrap_or_default();
+        if let Some(previous) = reusable.iter().copied().find(|view| view.provider == pid) {
+            let mut view = previous.clone();
+            view.diagnostics = diag;
+            if pid == ProviderId::Antigravity {
+                view.diagnostics.statusline_snapshot_at_ms =
+                    previous.diagnostics.statusline_snapshot_at_ms;
+            }
+            view.snapshot_age_secs = view
+                .five_hour_quota
+                .iter()
+                .chain(&view.weekly_quota)
+                .filter(|card| !card.is_estimated)
+                .filter_map(|card| card.observed_at_ms)
+                .max()
+                .map(|ts| ((now_ms - ts) / 1_000).max(0));
+            for card in view
+                .five_hour_quota
+                .iter_mut()
+                .chain(&mut view.weekly_quota)
+                .chain(&mut view.secondary_buckets)
+            {
+                if let (Some(reset), Some(seconds)) = (card.reset_at_ms, &mut card.reset_in_secs) {
+                    let remaining = (reset - now_ms) / 1_000;
+                    *seconds = if card.is_estimated {
+                        remaining.max(0)
+                    } else {
+                        remaining
+                    };
+                }
+            }
+            provider_views.push(view);
+            continue;
+        }
         let view =
             build_provider_view(pid, enabled, scope_key, ledger, pricing, cfg, diag, now_ms)?;
         for record in view.archive_updates {
@@ -494,10 +530,7 @@ fn build_provider_view(
     };
 
     // Precompute costs for every event once
-    let calcs: Vec<EventCostCalculation> = events
-        .iter()
-        .map(|ev| pricing.calculate_event(ev))
-        .collect();
+    let calcs = pricing.calculate_sorted(&events);
 
     // Aggregate windows, daily, weekly, models, sessions, sources
     let mut agg_5h = AggAcc::default();
@@ -510,8 +543,8 @@ fn build_provider_view(
     let mut daily_map: BTreeMap<NaiveDate, AggAcc> = BTreeMap::new();
     let mut weekly_map: BTreeMap<(i32, u32), (NaiveDate, AggAcc, BTreeSet<NaiveDate>)> =
         BTreeMap::new();
-    let mut source_map: HashMap<String, (AggAcc, BTreeSet<String>)> = HashMap::new();
-    let mut session_map: HashMap<String, SessionAcc> = HashMap::new();
+    let mut source_map: HashMap<&str, (AggAcc, BTreeSet<&str>)> = HashMap::new();
+    let mut session_map: HashMap<&str, SessionAcc> = HashMap::new();
 
     let mut week_events: Vec<&UsageEvent> = Vec::new();
     let mut rolling_7d_events: Vec<&UsageEvent> = Vec::new();
@@ -578,13 +611,13 @@ fn build_provider_view(
         wk_entry.2.insert(local_date);
 
         let src_entry = source_map
-            .entry(ev.source.clone())
+            .entry(&ev.source)
             .or_insert_with(|| (AggAcc::default(), BTreeSet::new()));
         src_entry.0.add(ev, calc);
-        src_entry.1.insert(ev.session_id.clone());
+        src_entry.1.insert(&ev.session_id);
 
         let sess = session_map
-            .entry(ev.session_id.clone())
+            .entry(&ev.session_id)
             .or_insert_with(|| SessionAcc {
                 source: ev.source.clone(),
                 title: ev.session_title.clone(),
@@ -598,7 +631,7 @@ fn build_provider_view(
         }
         sess.first_at_ms = sess.first_at_ms.min(ev.timestamp_ms);
         sess.last_at_ms = sess.last_at_ms.max(ev.timestamp_ms);
-        *sess.model_counts.entry(ev.model.clone()).or_insert(0) += 1;
+        *sess.model_counts.entry(&ev.model).or_insert(0) += 1;
         sess.agg.add(ev, calc);
     }
 
@@ -936,12 +969,17 @@ fn build_provider_view(
     provider_archive_updates.extend(hydrated_updates);
 
     // Build model breakdowns per window (with per-model sparkline & 7d baseline)
+    let baselines = rolling_tps_baselines(
+        provider,
+        &rolling_7d_events,
+        cfg.alerts.throttle_consecutive_samples.max(1),
+    );
     let models_this_week = build_model_breakdowns(
         provider,
         &events,
         &calcs,
         &events_week_idx,
-        &rolling_7d_events,
+        &baselines,
         win_week.total_cost_usd,
         usd_to_cny,
         cfg,
@@ -951,7 +989,7 @@ fn build_provider_view(
         &events,
         &calcs,
         &events_5h_idx,
-        &rolling_7d_events,
+        &baselines,
         win_5h.total_cost_usd,
         usd_to_cny,
         cfg,
@@ -961,7 +999,7 @@ fn build_provider_view(
         &events,
         &calcs,
         &events_today_idx,
-        &rolling_7d_events,
+        &baselines,
         win_today.total_cost_usd,
         usd_to_cny,
         cfg,
@@ -971,7 +1009,7 @@ fn build_provider_view(
         &events,
         &calcs,
         &events_7d_idx,
-        &rolling_7d_events,
+        &baselines,
         win_7d.total_cost_usd,
         usd_to_cny,
         cfg,
@@ -1097,11 +1135,11 @@ fn build_provider_view(
                 .model_counts
                 .into_iter()
                 .max_by(|(a, count_a), (b, count_b)| count_a.cmp(count_b).then_with(|| b.cmp(a)))
-                .map(|(m, _)| m)
+                .map(|(m, _)| m.to_owned())
                 .unwrap_or_else(|| "unknown".to_string());
             let v = acc.agg.finish(usd_to_cny);
             SessionSummaryView {
-                session_id,
+                session_id: session_id.to_owned(),
                 provider,
                 source: acc.source,
                 title: acc.title,
@@ -1125,7 +1163,7 @@ fn build_provider_view(
         .map(|(source, (acc, sess_ids))| {
             let v = acc.finish(usd_to_cny);
             SourceSummaryView {
-                source,
+                source: source.to_owned(),
                 sessions: sess_ids.len(),
                 requests: v.requests,
                 total_tokens: v.total_tokens,
@@ -1150,7 +1188,18 @@ fn build_provider_view(
     let week_expiry = rolling_7d_events
         .first()
         .map(|ev| ev.timestamp_ms.saturating_add(WEEKLY_MS).saturating_add(1));
-    let next_rolling_expiry_ms = five_hour_expiry.into_iter().chain(week_expiry).min();
+    let future_event = events
+        .get(events.partition_point(|e| e.timestamp_ms <= future_leeway_ms))
+        .map(|e| e.timestamp_ms - 5 * 60_000);
+    let future_snapshot = snapshots
+        .iter()
+        .map(|s| s.observed_at_ms)
+        .filter(|&ts| ts > now_ms)
+        .min();
+    let next_rolling_expiry_ms = [five_hour_expiry, week_expiry, future_event, future_snapshot]
+        .into_iter()
+        .flatten()
+        .min();
     Ok(ProviderProjection {
         archive_updates: provider_archive_updates,
         next_rolling_expiry_ms: next_rolling_expiry_ms.filter(|_| enabled),
@@ -1277,10 +1326,7 @@ pub(crate) fn archive_completed_cycles_before_prune(
         }
         _ => (now_ms, true),
     };
-    let calcs: Vec<EventCostCalculation> = events
-        .iter()
-        .map(|ev| pricing.calculate_event(ev))
-        .collect();
+    let calcs = pricing.calculate_sorted(&events);
     let updates = collect_completed_fixed_cycle_archives(
         provider,
         archive_bucket_id,
@@ -1727,12 +1773,17 @@ fn ranked_sessions(
     compare: impl Fn(&SessionSummaryView, &SessionSummaryView) -> std::cmp::Ordering,
 ) -> Vec<SessionSummaryView> {
     let mut ranked: Vec<_> = sessions.iter().collect();
-    ranked.sort_unstable_by(|a, b| {
+    let order = |a: &&SessionSummaryView, b: &&SessionSummaryView| {
         compare(a, b)
             .then_with(|| b.last_at_ms.cmp(&a.last_at_ms))
             .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-    ranked.into_iter().take(50).cloned().collect()
+    };
+    if ranked.len() > 50 {
+        ranked.select_nth_unstable_by(50, order);
+        ranked.truncate(50);
+    }
+    ranked.sort_unstable_by(order);
+    ranked.into_iter().cloned().collect()
 }
 
 fn build_tps_timelines(
@@ -1787,12 +1838,12 @@ fn build_tps_timelines(
     timelines
 }
 
-struct SessionAcc {
+struct SessionAcc<'a> {
     source: String,
     title: Option<String>,
     first_at_ms: i64,
     last_at_ms: i64,
-    model_counts: HashMap<String, u64>,
+    model_counts: HashMap<&'a str, u64>,
     agg: AggAcc,
 }
 
@@ -1913,18 +1964,51 @@ fn build_offline_estimated_card(
     }
 }
 
+// All four windows use the same chronological 7-day sample baseline.
+fn rolling_tps_baselines(
+    provider: ProviderId,
+    rolling_7d_events: &[&UsageEvent],
+    tail_n: usize,
+) -> HashMap<(String, ServiceTier), f64> {
+    let mut base_tps_samples = HashMap::new();
+    for event in rolling_7d_events {
+        if let Some(sample) = event.primary_tps_sample() {
+            let tier = if provider == ProviderId::Antigravity {
+                ServiceTier::Standard
+            } else {
+                event.service_tier
+            };
+            base_tps_samples
+                .entry((event.model.as_str(), tier))
+                .or_insert_with(Vec::new)
+                .push(sample);
+        }
+    }
+    base_tps_samples
+        .into_iter()
+        .filter_map(|((model, tier), pts)| {
+            let len = if pts.len() > tail_n {
+                pts.len() - tail_n
+            } else {
+                pts.len()
+            };
+            weighted_tps(pts.into_iter().take(len)).map(|value| ((model.to_owned(), tier), value))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_model_breakdowns(
     provider: ProviderId,
     events: &[UsageEvent],
     calcs: &[EventCostCalculation],
     indices: &[usize],
-    rolling_7d_events: &[&UsageEvent],
+    baselines: &HashMap<(String, ServiceTier), f64>,
     window_total_usd: f64,
     usd_to_cny: f64,
     cfg: &AppConfig,
 ) -> Vec<ModelBreakdownView> {
-    struct ModelGroup {
+    struct ModelGroup<'a> {
         model_id: String,
         normalized_model: Option<String>,
         display_name: String,
@@ -1932,11 +2016,13 @@ fn build_model_breakdowns(
         service_tier: ServiceTier,
         pricing_source: String,
         agg: AggAcc,
-        periods: HashMap<String, PricePeriodSummaryView>,
-        tps_samples: Vec<TpsSamplePoint>,
+        periods: HashMap<&'a str, PricePeriodSummaryView>,
+        tps_samples: VecDeque<(i64, u64, f64)>,
     }
 
-    let mut groups: HashMap<(String, ServiceTier), ModelGroup> = HashMap::new();
+    // The sparkline needs ten points and throttling only inspects the tail.
+    let tail_n = cfg.alerts.throttle_consecutive_samples.max(1);
+    let mut groups: HashMap<(&str, ServiceTier), ModelGroup> = HashMap::new();
     for &idx in indices {
         let ev = &events[idx];
         let calc = &calcs[idx];
@@ -1945,7 +2031,7 @@ fn build_model_breakdowns(
         } else {
             ev.service_tier
         };
-        let key = (ev.model.clone(), tier);
+        let key = (ev.model.as_str(), tier);
         let group = groups.entry(key).or_insert_with(|| {
             let (norm, disp, vend, src) = match &calc.resolved {
                 Some(p) => (
@@ -1970,97 +2056,68 @@ fn build_model_breakdowns(
                 pricing_source: src,
                 agg: AggAcc::default(),
                 periods: HashMap::new(),
-                tps_samples: Vec::new(),
+                tps_samples: VecDeque::new(),
             }
         });
         group.agg.add(ev, calc);
         if let Some((toks, secs)) = ev.primary_tps_sample() {
-            group.tps_samples.push(TpsSamplePoint {
-                timestamp_ms: ev.timestamp_ms,
-                model: ev.model.clone(),
-                service_tier: tier,
-                tps: toks as f64 / secs,
-                output_tokens: toks,
-                duration_secs: secs,
-            });
+            if group.tps_samples.len() == tail_n.max(10) {
+                group.tps_samples.pop_front();
+            }
+            group.tps_samples.push_back((ev.timestamp_ms, toks, secs));
         }
         if let Some(ref p) = calc.resolved {
-            let entry =
-                group
-                    .periods
-                    .entry(p.version.clone())
-                    .or_insert_with(|| PricePeriodSummaryView {
-                        version: p.version.clone(),
-                        service_tier: p.service_tier,
-                        effective_from_ms: p.effective_from_ms,
-                        effective_to_ms: p.effective_to_ms,
-                        input_per_m: p.input_per_m,
-                        cache_read_per_m: p.cache_read_per_m,
-                        cache_write_per_m: p.cache_write_per_m,
-                        output_per_m: p.output_per_m,
-                        requests: 0,
-                        equivalent_usd: 0.0,
-                    });
+            let entry = group
+                .periods
+                .entry(&p.version)
+                .or_insert_with(|| PricePeriodSummaryView {
+                    version: p.version.clone(),
+                    service_tier: p.service_tier,
+                    effective_from_ms: p.effective_from_ms,
+                    effective_to_ms: p.effective_to_ms,
+                    input_per_m: p.input_per_m,
+                    cache_read_per_m: p.cache_read_per_m,
+                    cache_write_per_m: p.cache_write_per_m,
+                    output_per_m: p.output_per_m,
+                    requests: 0,
+                    equivalent_usd: 0.0,
+                });
             entry.requests += 1;
             entry.equivalent_usd += calc.total_usd;
         }
     }
 
-    // Compute 7-day baseline TPS per (model, service_tier), excluding candidate tail under inspection
-    let tail_n = cfg.alerts.throttle_consecutive_samples.max(1);
-    let mut base_tps_samples: HashMap<(String, ServiceTier), Vec<TpsSamplePoint>> = HashMap::new();
-    for ev in rolling_7d_events {
-        if let Some((toks, secs)) = ev.primary_tps_sample() {
-            let tier = if provider == ProviderId::Antigravity {
-                ServiceTier::Standard
-            } else {
-                ev.service_tier
-            };
-            base_tps_samples
-                .entry((ev.model.clone(), tier))
-                .or_default()
-                .push(TpsSamplePoint {
-                    timestamp_ms: ev.timestamp_ms,
-                    model: ev.model.clone(),
-                    service_tier: tier,
-                    tps: toks as f64 / secs,
-                    output_tokens: toks,
-                    duration_secs: secs,
-                });
-        }
-    }
-    for pts in base_tps_samples.values_mut() {
-        pts.sort_by_key(|p| p.timestamp_ms);
-    }
-
     let mut rows: Vec<ModelBreakdownView> = groups
         .into_values()
-        .map(|mut g| {
+        .map(|g| {
             let stats = g.agg.finish(usd_to_cny);
             let share = if window_total_usd > 1e-9 {
                 (stats.total_cost_usd / window_total_usd) * 100.0
             } else {
                 0.0
             };
-            g.tps_samples.sort_by_key(|p| p.timestamp_ms);
-            let baseline_7d_tps = base_tps_samples
+            let baseline_7d_tps = baselines
                 .get(&(g.model_id.clone(), g.service_tier))
-                .and_then(|pts| {
-                    let slice = if pts.len() > tail_n {
-                        &pts[..pts.len() - tail_n]
-                    } else {
-                        &pts[..]
-                    };
-                    weighted_mean_tps(slice)
-                });
+                .copied();
+            let mut sparkline: Vec<_> = g
+                .tps_samples
+                .into_iter()
+                .map(|(timestamp_ms, tokens, seconds)| TpsSamplePoint {
+                    timestamp_ms,
+                    model: g.model_id.clone(),
+                    service_tier: g.service_tier,
+                    tps: tokens as f64 / seconds,
+                    output_tokens: tokens,
+                    duration_secs: seconds,
+                })
+                .collect();
             let throttle_status = crate::forecast::evaluate_throttle_status(
-                &g.tps_samples,
+                &sparkline,
                 baseline_7d_tps,
                 cfg.alerts.throttle_drop_pct,
                 tail_n,
             );
-            let skip = g.tps_samples.len().saturating_sub(10);
-            let sparkline = g.tps_samples[skip..].to_vec();
+            sparkline.drain(..sparkline.len().saturating_sub(10));
             let mut periods: Vec<PricePeriodSummaryView> = g.periods.into_values().collect();
             periods.sort_by_key(|p| p.effective_from_ms.unwrap_or(i64::MIN));
             ModelBreakdownView {

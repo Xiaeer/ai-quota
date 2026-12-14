@@ -1148,11 +1148,15 @@ pub fn compute_anti_throttle(
 }
 
 pub fn weighted_mean_tps(samples: &[TpsSamplePoint]) -> Option<f64> {
+    weighted_tps(samples.iter().map(|s| (s.output_tokens, s.duration_secs)))
+}
+
+pub(crate) fn weighted_tps(samples: impl Iterator<Item = (u64, f64)>) -> Option<f64> {
     let mut toks = 0u64;
     let mut secs = 0.0f64;
-    for s in samples {
-        toks = toks.saturating_add(s.output_tokens);
-        secs += s.duration_secs;
+    for (tokens, seconds) in samples {
+        toks = toks.saturating_add(tokens);
+        secs += seconds;
     }
     if secs > 0.0 && toks > 0 {
         Some(toks as f64 / secs)

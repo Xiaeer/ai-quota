@@ -413,6 +413,11 @@ export interface ModelPriceOverride {
   longOutputPerM: number | null;
 }
 
+export interface WindowCacheConfig {
+  panelSeconds: number;
+  popoverSeconds: number;
+}
+
 export interface AppConfig {
   currency: CurrencyMode;
   usdToCny: number;
@@ -450,6 +455,7 @@ export interface AppConfig {
     pillAutoDock: boolean;
     pillHoverPopover: boolean;
     pillIdleOpacity: number;
+    windowCache: WindowCacheConfig;
     pillHideFullscreen: boolean;
     pillX: number | null;
     pillY: number | null;

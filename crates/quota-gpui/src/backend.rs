@@ -212,7 +212,7 @@ async fn refresh_worker(
 ) {
     while requests.recv().await.is_some() {
         let hub = hub.clone();
-        let result = spawn_blocking(move || hub.force_refresh().map(|_| ())).await;
+        let result = spawn_blocking(move || hub.refresh_published()).await;
         let error = result
             .map_err(anyhow::Error::from)
             .and_then(std::convert::identity)
@@ -516,7 +516,7 @@ async fn save_full_config_inner(
 // Commit and refresh are separate outcomes. Never discard a committed change on scan failure.
 async fn refresh_after_save(hub: &WatchHub) -> Option<String> {
     let hub = hub.clone();
-    spawn_blocking(move || hub.force_refresh().map(|_| ()))
+    spawn_blocking(move || hub.refresh_published())
         .await
         .map_err(anyhow::Error::from)
         .and_then(std::convert::identity)

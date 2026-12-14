@@ -15,6 +15,72 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use quota_core::AppConfig;
+use std::time::{Duration, Instant};
+
+/// Retain the view (including drafts and scroll handles) independently of the
+/// native window. Record when it was hidden so changing a delay applies to
+/// time already spent hidden, even when switching away from "never".
+pub(super) struct WindowCache<V: gpui::Render + 'static> {
+    pub handle: Option<WindowHandle<V>>,
+    view: Option<Entity<V>>,
+    hidden_since: Option<Instant>,
+    lifetime: Option<Duration>,
+}
+
+impl<V: gpui::Render + 'static> WindowCache<V> {
+    pub fn new(seconds: i32) -> Self {
+        Self {
+            handle: None,
+            view: None,
+            hidden_since: None,
+            lifetime: Self::lifetime(seconds),
+        }
+    }
+
+    pub fn hwnd(&self, cx: &mut AsyncApp) -> Option<isize> {
+        self.handle
+            .and_then(|handle| window_hwnd(cx, handle.into()))
+    }
+
+    fn lifetime(seconds: i32) -> Option<Duration> {
+        u64::try_from(seconds).ok().map(Duration::from_secs)
+    }
+
+    pub fn set_delay(&mut self, cx: &mut AsyncApp, seconds: i32) {
+        self.lifetime = Self::lifetime(seconds);
+        self.release_if_idle(cx, Instant::now());
+    }
+
+    pub fn shown(&mut self) {
+        self.hidden_since = None;
+    }
+
+    pub fn hidden(&mut self, cx: &mut AsyncApp) {
+        if self.handle.is_some() {
+            let now = Instant::now();
+            self.hidden_since.get_or_insert(now);
+            self.release_if_idle(cx, now);
+        }
+    }
+
+    pub fn release_if_idle(&mut self, cx: &mut AsyncApp, now: Instant) {
+        let (Some(hidden), Some(lifetime)) = (self.hidden_since, self.lifetime) else {
+            return;
+        };
+        if now.saturating_duration_since(hidden) < lifetime {
+            return;
+        }
+        self.hidden_since = None;
+        if let Some(handle) = self.handle.take() {
+            self.view = handle
+                .update(cx, |_, window, cx| {
+                    window.remove_window();
+                    cx.entity()
+                })
+                .ok();
+        }
+    }
+}
 
 pub(super) fn open_pill_window(
     store: Entity<QuotaStore>,
@@ -54,14 +120,17 @@ pub(super) fn open_pill_window(
     Ok(handle)
 }
 
-pub(super) fn open_popover_window(
+fn open_popover_window(
     store: Entity<QuotaStore>,
-    cx: &mut App,
+    cache: &mut WindowCache<PopoverView>,
+    height: f32,
+    cx: &mut AsyncApp,
 ) -> anyhow::Result<WindowHandle<PopoverView>> {
+    let previous = cache.view.clone();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(100.0), px(100.0)),
-            size: size(px(POPOVER_WIDTH), px(POPOVER_DEFAULT_HEIGHT)),
+            size: size(px(POPOVER_WIDTH), px(height)),
         })),
         // Avoid GPUI's hidden-titlebar WM_NCCALCSIZE frame insets on borderless PopUp windows.
         titlebar: Some(TitlebarOptions {
@@ -81,8 +150,15 @@ pub(super) fn open_popover_window(
 
     let handle = cx.open_window(options, |window, cx| {
         window.on_window_should_close(cx, |_, _| false);
-        cx.new(|cx| PopoverView::new(store, window, cx))
+        let view = previous.unwrap_or_else(|| cx.new(|cx| PopoverView::new(store, cx)));
+        view.update(cx, |view, cx| view.attach_window(window, cx));
+        view
     })?;
+    cache.view = None;
+    if let Some(hwnd) = window_hwnd(cx, handle.into()) {
+        win32::configure_floating_window(hwnd, false);
+        win32::apply_rounded_corners(hwnd);
+    }
     Ok(handle)
 }
 
@@ -156,7 +232,6 @@ pub(super) fn sync_pill_geometry(
             cx.notify();
         }
     });
-    let _ = cx.update_window((*handle).into(), |_, window, _| window.refresh());
 }
 
 pub(super) fn visible_pill_rect(
@@ -208,7 +283,7 @@ fn compute_popover_rect(
 
 pub(super) fn show_popover(
     cx: &mut AsyncApp,
-    handle: &WindowHandle<PopoverView>,
+    cache: &mut WindowCache<PopoverView>,
     store: &Entity<QuotaStore>,
     anchor: Option<ScreenRect>,
     pill_rect: Option<ScreenRect>,
@@ -218,6 +293,17 @@ pub(super) fn show_popover(
         .read_entity(store, |s, _| s.desired_popover_height())
         .unwrap_or(POPOVER_DEFAULT_HEIGHT);
 
+    if cache.handle.is_none() {
+        match open_popover_window(store.clone(), cache, desired_height, cx) {
+            Ok(handle) => cache.handle = Some(handle),
+            Err(error) => {
+                crate::log_error(&format!("创建快查失败: {error:#}"));
+                return;
+            }
+        }
+    }
+    cache.shown();
+    let Some(handle) = &cache.handle else { return };
     // Phase 1: Read HWND & scale factor, then release AppCell borrow.
     let Ok(Some((hwnd, scale))) = cx.update_window((*handle).into(), |_, window, _| {
         win32::hwnd_from_window(window).map(|h| (h, window.scale_factor()))
@@ -233,8 +319,10 @@ pub(super) fn show_popover(
     // If moving to a monitor with a different DPI changed the scale factor, re-fit once.
     let new_scale = window_scale(cx, (*handle).into());
     if (new_scale - scale).abs() > 0.01 {
-        let rect = compute_popover_rect(hwnd, anchor, pill_rect, new_scale, desired_height);
-        win32::set_window_rect(hwnd, rect, Some(true), activate);
+        let adjusted = compute_popover_rect(hwnd, anchor, pill_rect, new_scale, desired_height);
+        if adjusted != rect {
+            win32::set_window_rect(hwnd, adjusted, None, false);
+        }
     }
 
     // Phase 3: Update store visibility & request frame. Focus state is confirmed by
@@ -274,10 +362,10 @@ pub(super) fn resize_visible_popover(
 
 pub(super) fn hide_popover(
     cx: &mut AsyncApp,
-    handle: &WindowHandle<PopoverView>,
+    cache: &mut WindowCache<PopoverView>,
     store: &Entity<QuotaStore>,
 ) {
-    if let Some(hwnd) = window_hwnd(cx, (*handle).into()) {
+    if let Some(hwnd) = cache.hwnd(cx) {
         win32::set_window_visible(hwnd, false, false);
     }
     let _ = cx.update_entity(store, |s, cx| {
@@ -285,11 +373,14 @@ pub(super) fn hide_popover(
         s.popover_focused = false;
         cx.notify();
     });
+    cache.hidden(cx);
 }
 
 pub(super) fn open_main_panel_window(
     cx: &mut AsyncApp,
     store: Entity<QuotaStore>,
+    cache: &mut WindowCache<MainPanelView>,
+    placement: Option<win32::MainPlacement>,
 ) -> anyhow::Result<WindowHandle<MainPanelView>> {
     let tx_close = cx
         .read_entity(&store, |s, _| s.tx.clone())
@@ -316,29 +407,32 @@ pub(super) fn open_main_panel_window(
     };
 
     let store_for_view = store.clone();
+    let previous = cache.view.clone();
     let handle = cx.open_window(options, move |window, cx| {
         let tx = tx_close.clone();
         window.on_window_should_close(cx, move |_, _| {
             let _ = tx.send(HostCommand::HideMainPanel);
             false
         });
-        cx.new(|cx| MainPanelView::new(store_for_view.clone(), window, cx))
+        let view = previous.unwrap_or_else(|| cx.new(|cx| MainPanelView::new(store_for_view, cx)));
+        view.update(cx, |view, cx| view.attach_window(window, cx));
+        view
     })?;
 
-    // Configure Win32 icon, DWM theme, and centered initial bounds outside AppCell borrows.
-    let theme_pref = cx
-        .read_entity(&store, |s, _| s.config.desktop.theme.clone())
-        .unwrap_or_else(|_| "dark".to_owned());
-    if let Ok(Some((hwnd, scale, dark))) = cx.update_window(handle.into(), |_, window, _| {
-        let dark = ResolvedTheme::resolve(&theme_pref, window.appearance()) == ResolvedTheme::Dark;
-        win32::hwnd_from_window(window).map(|h| (h, window.scale_factor(), dark))
-    }) {
+    cache.view = None;
+    // Apply placement outside GPUI borrows. SetWindowPlacement also shows
+    // the window, so postpone it until the title bar theme has been applied.
+    if let Some(hwnd) = window_hwnd(cx, handle.into()) {
         win32::apply_main_window_icon(hwnd, APP_ICON_PNG);
-        win32::sync_main_window_theme(hwnd, dark);
-        let (_screen, work) =
-            win32::monitor_bounds_for_window(Some(hwnd), win32::cursor_position());
-        let rect = win32::place_main_panel(work, scale);
-        win32::set_main_window_rect(hwnd, rect);
+        if placement.is_none() {
+            let scale = window_scale(cx, handle.into());
+            let (_screen, work) =
+                win32::monitor_bounds_for_window(Some(hwnd), win32::cursor_position());
+            let rect = win32::place_main_panel(work, scale);
+            if win32::window_rect(hwnd) != Some(rect) {
+                win32::set_main_window_rect(hwnd, rect);
+            }
+        }
     }
 
     Ok(handle)
@@ -348,6 +442,7 @@ pub(super) fn show_main_panel(
     cx: &mut AsyncApp,
     handle: &WindowHandle<MainPanelView>,
     store: &Entity<QuotaStore>,
+    placement: Option<win32::MainPlacement>,
 ) {
     let theme_pref = cx
         .read_entity(store, |s, _| s.config.desktop.theme.clone())
@@ -357,6 +452,9 @@ pub(super) fn show_main_panel(
         win32::hwnd_from_window(window).map(|h| (h, dark))
     }) {
         win32::sync_main_window_theme(hwnd, dark);
+        if let Some(placement) = placement {
+            win32::restore_placement(hwnd, placement);
+        }
         win32::show_main_window(hwnd);
     }
     let _ = cx.update_entity(store, |s, cx| {

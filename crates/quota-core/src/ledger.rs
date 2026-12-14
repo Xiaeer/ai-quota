@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -277,6 +277,47 @@ impl Ledger {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(owned_params), read_usage_event)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Read only timing candidates from the affected sessions. The session/time
+    /// index also serves the IN query without constructing a placeholder per id.
+    pub(crate) fn codex_timing_events(
+        &self,
+        scope: &str,
+        threads: Option<&BTreeSet<String>>,
+        new_ids: &HashSet<&str>,
+        replaced_paths: &HashSet<&str>,
+        occupied: &mut HashSet<(String, i64)>,
+    ) -> Result<Vec<UsageEvent>> {
+        if threads.is_some_and(BTreeSet::is_empty) {
+            return Ok(Vec::new());
+        }
+        let mut sql = format!(
+            "{SELECT_USAGE_EVENTS}
+            WHERE provider = 'codex' AND scope_key = ?1
+            AND duration_ms > 0 AND response_end_ms IS NOT NULL"
+        );
+        let mut values = vec![scope.to_owned()];
+        if let Some(threads) = threads {
+            sql.push_str(" AND session_id IN (SELECT value FROM json_each(?2))");
+            values.push(serde_json::to_string(threads)?);
+        }
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params_from_iter(values))?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            if new_ids.contains(row.get_ref("id")?.as_str()?)
+                || replaced_paths.contains(row.get_ref("source_path")?.as_str()?)
+            {
+                continue;
+            }
+            if let Some(ms) = row.get::<_, Option<i64>>("response_received_at_ms")? {
+                occupied.insert((row.get("session_id")?, ms));
+            } else {
+                pending.push(read_usage_event(row)?);
+            }
+        }
+        Ok(pending)
     }
 
     pub(crate) fn session_requests(
@@ -709,6 +750,74 @@ mod tests {
             source_path: "rollout-a.jsonl".into(),
             source_line: 12,
         }
+    }
+
+    #[test]
+    fn chronological_prices_cross_launch_and_fast_tier_boundaries() {
+        let catalog = crate::pricing::PricingCatalog::builtin_only();
+        for (model, tier, boundary) in [
+            ("gpt-6.2-sol", ServiceTier::Standard, "2026-11-17T00:00:00Z"),
+            ("gpt-5.6-sol", ServiceTier::Fast, "2026-07-30T00:00:00Z"),
+        ] {
+            let at = chrono::DateTime::parse_from_rfc3339(boundary)
+                .unwrap()
+                .timestamp_millis();
+            let events = [at - 1, at, at + 1].map(|timestamp_ms| UsageEvent {
+                model: model.to_owned(),
+                service_tier: tier,
+                timestamp_ms,
+                ..sample_usage_event()
+            });
+            let prices = catalog.calculate_sorted(&events);
+            assert!(!prices[0].is_priced && prices[1].is_priced);
+            for (event, price) in events.iter().zip(prices.iter()) {
+                assert_eq!(price.total_usd, catalog.calculate_event(event).total_usd);
+            }
+            assert!(std::sync::Arc::ptr_eq(
+                prices[1].resolved.as_ref().unwrap(),
+                prices[2].resolved.as_ref().unwrap(),
+            ));
+        }
+    }
+
+    #[test]
+    fn codex_backfill_filters_sessions_and_respects_response_ownership() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let pending = sample_usage_event();
+        let mut filled = pending.clone();
+        filled.id = "filled".into();
+        filled.response_received_at_ms = Some(filled.timestamp_ms - 100);
+        let mut unrelated = pending.clone();
+        unrelated.id = "other".into();
+        unrelated.session_id = "other".into();
+        ledger
+            .upsert_usage_events_scoped("scope", &[pending, filled, unrelated])
+            .unwrap();
+        let threads = BTreeSet::from(["sess-1".to_owned()]);
+        let mut occupied = HashSet::new();
+        let rows = ledger
+            .codex_timing_events(
+                "scope",
+                Some(&threads),
+                &HashSet::new(),
+                &HashSet::new(),
+                &mut occupied,
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "ev-1");
+        assert!(occupied.contains(&("sess-1".into(), rows[0].timestamp_ms - 100)));
+        occupied.clear();
+        let rows = ledger
+            .codex_timing_events(
+                "scope",
+                Some(&threads),
+                &HashSet::new(),
+                &HashSet::from(["rollout-a.jsonl"]),
+                &mut occupied,
+            )
+            .unwrap();
+        assert!(rows.is_empty() && occupied.is_empty());
     }
 
     #[test]

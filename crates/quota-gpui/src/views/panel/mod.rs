@@ -109,6 +109,7 @@ pub struct MainPanelView {
     pub store: Entity<QuotaStore>,
     pub focus_handle: FocusHandle,
     pub active_tab: PanelTab,
+    scroll: [gpui::ScrollHandle; 4],
     pub(crate) compact: bool,
     pub open_select: Option<SharedString>,
     // Tab 1: Overview
@@ -131,7 +132,7 @@ pub struct MainPanelView {
     pub providers_tab_provider: ProviderId,
     pub expanded_model_key: Option<String>,
     pub session_order: SessionOrder,
-    pub session_search_input: Entity<TextInput>,
+    session_search_input: Option<Entity<TextInput>>,
     pub session_search_query: String,
     pub expanded_session_id: Option<String>,
     pub session_page_cursors: Vec<Option<String>>,
@@ -145,12 +146,12 @@ pub struct MainPanelView {
     submitted: Option<(AppConfig, Vec<String>)>,
     pub confirm_delete: Option<String>,
     input_theme: String,
-    pub settings_inputs: SettingsInputs,
+    settings_inputs: Option<SettingsInputs>,
     pub settings_validation_error: Option<String>,
 }
 
 impl MainPanelView {
-    pub fn new(store: Entity<QuotaStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<QuotaStore>, cx: &mut Context<Self>) -> Self {
         cx.observe(&store, |this, store, cx| {
             let (rev, save_id) = {
                 let s = store.read(cx);
@@ -164,8 +165,10 @@ impl MainPanelView {
                 let latest = store.read(cx).config.clone();
                 this.reset_draft_from(&latest, rev, cx);
             }
-            this.refresh_open_session(cx);
-            cx.notify();
+            if store.read(cx).main_panel_visible {
+                this.refresh_open_session(cx);
+                cx.notify();
+            }
         })
         .detach();
 
@@ -178,36 +181,13 @@ impl MainPanelView {
             )
         };
 
-        let session_search_input =
-            cx.new(|cx| TextInput::new(cx, "", "按标题 / 模型 / 会话 ID 筛选..."));
-        cx.subscribe(&session_search_input, |this, _, ev: &TextInputEvent, cx| {
-            if let TextInputEvent::Change(val) = ev {
-                this.session_search_query = val.clone();
-                cx.notify();
-            }
-        })
-        .detach();
-
-        let settings_inputs = build_settings_inputs(&initial_cfg, cx);
-        wire_settings_input_subscriptions(&settings_inputs, cx);
-
         let focus_handle = cx.focus_handle();
-        let focus_for_act = focus_handle.clone();
-        cx.observe_window_activation(window, move |_, window, cx| {
-            if window.is_window_active() && !focus_for_act.is_focused(window) {
-                // Keep focus on active inputs if already inside; otherwise focus root for hotkeys.
-                if window.focused(cx).is_none() {
-                    window.focus(&focus_for_act);
-                }
-            }
-        })
-        .detach();
-
         Self {
             trend: cx.new(|cx| overview::SpendingTrend::new(store.clone(), cx)),
             store,
             focus_handle,
             active_tab: PanelTab::Overview,
+            scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
             compact: false,
             open_select: None,
             radar_provider: ProviderId::Antigravity,
@@ -226,7 +206,7 @@ impl MainPanelView {
             providers_tab_provider: ProviderId::Antigravity,
             expanded_model_key: None,
             session_order: SessionOrder::Cost,
-            session_search_input,
+            session_search_input: None,
             session_search_query: String::new(),
             expanded_session_id: None,
             session_page_cursors: vec![None],
@@ -239,17 +219,32 @@ impl MainPanelView {
             submitted: None,
             confirm_delete: None,
             input_theme: String::new(),
-            settings_inputs,
+            settings_inputs: None,
             settings_validation_error: None,
         }
+    }
+
+    pub fn attach_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus_for_act = self.focus_handle.clone();
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() && !focus_for_act.is_focused(window) {
+                // Keep focus on active inputs if already inside; otherwise focus root for hotkeys.
+                if window.focused(cx).is_none() {
+                    window.focus(&focus_for_act);
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn is_draft_dirty(&self, cx: &gpui::App) -> bool {
         if self.draft != self.draft_base {
             return true;
         }
+        let Some(i) = &self.settings_inputs else {
+            return false;
+        };
         let base = &self.draft_base;
-        let i = &self.settings_inputs;
         i.agy_custom_monthly.read(cx).value().trim()
             != base
                 .antigravity
@@ -271,7 +266,7 @@ impl MainPanelView {
     }
 
     fn numeric_inputs(&self, cx: &gpui::App) -> Vec<String> {
-        let i = &self.settings_inputs;
+        let i = self.settings_inputs();
         [
             &i.usd_to_cny,
             &i.pill_idle_opacity,
@@ -308,26 +303,33 @@ impl MainPanelView {
         self.draft = cfg.clone();
         self.draft_config_revision = rev;
         self.settings_validation_error = None;
-        sync_inputs_from_config(&self.settings_inputs, cfg, cx);
+        if let Some(inputs) = &self.settings_inputs {
+            sync_inputs_from_config(inputs, cfg, cx);
+        }
     }
 
     pub fn sync_input_themes(&self, theme_pref: &str, cx: &mut Context<Self>) {
+        if let Some(search) = &self.session_search_input {
+            search.update(cx, |i, _| i.set_theme_preference(theme_pref));
+        }
+        let Some(inputs) = &self.settings_inputs else {
+            return;
+        };
         let all = [
-            &self.session_search_input,
-            &self.settings_inputs.usd_to_cny,
-            &self.settings_inputs.global_hotkey,
-            &self.settings_inputs.pill_idle_opacity,
-            &self.settings_inputs.agy_custom_monthly,
-            &self.settings_inputs.codex_custom_monthly,
-            &self.settings_inputs.codex_home,
-            &self.settings_inputs.agy_cli_dir,
-            &self.settings_inputs.agy_app_dir,
-            &self.settings_inputs.low_quota_threshold,
-            &self.settings_inputs.web_port,
-            &self.settings_inputs.override_model_id,
-            &self.settings_inputs.override_input_per_m,
-            &self.settings_inputs.override_cache_read_per_m,
-            &self.settings_inputs.override_output_per_m,
+            &inputs.usd_to_cny,
+            &inputs.global_hotkey,
+            &inputs.pill_idle_opacity,
+            &inputs.agy_custom_monthly,
+            &inputs.codex_custom_monthly,
+            &inputs.codex_home,
+            &inputs.agy_cli_dir,
+            &inputs.agy_app_dir,
+            &inputs.low_quota_threshold,
+            &inputs.web_port,
+            &inputs.override_model_id,
+            &inputs.override_input_per_m,
+            &inputs.override_cache_read_per_m,
+            &inputs.override_output_per_m,
         ];
         for input in all {
             input.update(cx, |i, _| i.set_theme_preference(theme_pref));
@@ -355,7 +357,33 @@ impl MainPanelView {
         }
     }
 
+    pub(crate) fn settings_inputs(&self) -> &SettingsInputs {
+        self.settings_inputs
+            .as_ref()
+            .expect("settings tab initializes inputs before rendering")
+    }
+
     pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        if tab == PanelTab::Providers && self.session_search_input.is_none() {
+            let session_search_input =
+                cx.new(|cx| TextInput::new(cx, "", "按标题 / 模型 / 会话 ID 筛选..."));
+            cx.subscribe(&session_search_input, |this, _, ev: &TextInputEvent, cx| {
+                if let TextInputEvent::Change(val) = ev {
+                    this.session_search_query = val.clone();
+                    cx.notify();
+                }
+            })
+            .detach();
+
+            self.session_search_input = Some(session_search_input);
+            self.input_theme.clear();
+        }
+        if tab == PanelTab::Settings && self.settings_inputs.is_none() {
+            let inputs = build_settings_inputs(&self.draft, cx);
+            wire_settings_input_subscriptions(&inputs, cx);
+            self.settings_inputs = Some(inputs);
+            self.input_theme.clear();
+        }
         self.active_tab = tab;
         self.open_select = None;
         self.confirm_delete = None;
@@ -452,7 +480,7 @@ impl Render for MainPanelView {
         let theme_kind = ResolvedTheme::resolve(&theme_pref, window.appearance());
         let palette = ThemePalette::for_theme(theme_kind);
         let pal = palette;
-        let vm = snapshot.as_ref().map(|s| &s.dashboard);
+        let vm = snapshot.as_ref().map(|s| s.dashboard.as_ref());
 
         // Sidebar
         self.compact = window.viewport_size().width < px(1180.0);
@@ -471,6 +499,7 @@ impl Render for MainPanelView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll[self.active_tab as usize])
             .p(px(20.0))
             .flex()
             .flex_col()

@@ -30,7 +30,12 @@ pub(super) struct SpendingTrend {
 
 impl SpendingTrend {
     pub(super) fn new(store: gpui::Entity<QuotaStore>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |_, store, cx| {
+            if store.read(cx).main_panel_visible {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             store,
             days: 14,

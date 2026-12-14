@@ -1,10 +1,11 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Bell, CheckCircle2, ExternalLink, Globe, RefreshCw, Sliders, Trash2 } from "lucide-react";
 import { ProviderLogo } from "../components/ProviderLogo";
-import type { AppConfig, CurrencyMode, DashboardViewModel, EffectivePricingRow, PricingDiffReport, PricingRateTuple, ProviderView, WebServerStatus } from "../types/quota";
+import type { AppConfig, CurrencyMode, DashboardViewModel, EffectivePricingRow, PricingDiffReport, PricingRateTuple, ProviderView, WebServerStatus, WindowCacheConfig } from "../types/quota";
 import {
   applyPricingUpdate,
   deletePricingOverride,
+  fetchWindowCache,
   getConfig,
   getEffectivePricing,
   getWebServerStatus,
@@ -21,6 +22,57 @@ type Notice = { text: string; error?: boolean };
 
 const inputClass = "w-full rounded-lg border border-quota-border bg-quota-input px-3 py-1.5 text-sm text-quota-primary placeholder:text-quota-muted focus:border-quota-agy focus:outline-none";
 const selectClass = "w-full rounded-lg border border-quota-border bg-quota-select px-3 py-1.5 text-sm text-quota-primary focus:border-quota-agy focus:outline-none";
+
+function formatCacheDelay(seconds: number) {
+  if (seconds === -1) return "永不释放";
+  if (seconds === 0) return "立即释放";
+  return seconds < 60 ? `${seconds} 秒` : `${seconds / 60} 分钟`;
+}
+
+function BrowserSettings({ refreshCount }: { refreshCount: number }) {
+  const [cache, setCache] = useState<WindowCacheConfig | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let request: AbortController | undefined;
+    const load = () => {
+      request?.abort();
+      request = new AbortController();
+      const { signal } = request;
+      void fetchWindowCache(signal).then((value) => {
+        if (signal.aborted) return;
+        setCache(value);
+        setFailed(false);
+      }).catch(() => {
+        if (!signal.aborted) setFailed(true);
+      });
+    };
+    load();
+    window.addEventListener("focus", load);
+    return () => {
+      request?.abort();
+      window.removeEventListener("focus", load);
+    };
+  }, [refreshCount]);
+
+  return (
+    <section className="glass-card space-y-3 rounded-xl p-5 text-sm text-quota-secondary">
+      <h2 className="text-base font-semibold text-quota-primary">窗口内存管理</h2>
+      {failed ? <p>暂时无法读取桌面设置，请刷新重试。</p> : cache ? (
+        <dl className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <dt>主面板延迟释放</dt>
+            <dd className="mt-1 font-medium text-quota-primary">{formatCacheDelay(cache.panelSeconds)}</dd>
+          </div>
+          <div>
+            <dt>快查延迟释放</dt>
+            <dd className="mt-1 font-medium text-quota-primary">{formatCacheDelay(cache.popoverSeconds)}</dd>
+          </div>
+        </dl>
+      ) : <p>正在读取桌面设置…</p>}
+      <p>当前为浏览器只读模式。请在 AI Quota 桌面端的「价格表与设置」中修改配置或覆盖模型价格。</p>
+    </section>
+  );
+}
 
 export function DashboardSettings({
   isDesktop,
@@ -216,9 +268,7 @@ export function DashboardSettings({
       {visible && (
         <>
           {!isDesktop ? (
-            <div className="glass-card rounded-xl p-6 text-sm text-quota-secondary">
-              当前处于浏览器只读模式（`127.0.0.1`），修改配置与覆盖模型价格请在 AI Quota 桌面端内操作。
-            </div>
+            <BrowserSettings refreshCount={refreshCount} />
           ) : (
             cfg && (
               <div className="space-y-6">

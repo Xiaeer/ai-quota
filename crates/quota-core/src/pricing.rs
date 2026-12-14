@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -167,7 +167,7 @@ pub struct ResolvedPrice {
 
 #[derive(Debug, Clone, Default)]
 pub struct EventCostCalculation {
-    pub resolved: Option<ResolvedPrice>,
+    pub resolved: Option<Arc<ResolvedPrice>>,
     pub is_priced: bool,
     pub is_estimated: bool,
     pub long_context_applied: bool,
@@ -493,9 +493,54 @@ impl PricingCatalog {
     }
 
     pub fn calculate_event(&self, ev: &UsageEvent) -> EventCostCalculation {
-        let resolved_opt = self.resolve(&ev.model, ev.timestamp_ms, ev.service_tier);
+        self.calculate_with_price(
+            ev,
+            self.resolve(&ev.model, ev.timestamp_ms, ev.service_tier)
+                .map(Arc::new),
+        )
+    }
 
-        let (price, is_priced, is_estimated) = match resolved_opt {
+    /// Events arrive in ledger time order. Share immutable price metadata up
+    /// to the next rule or tier boundary, including gaps in pricing history.
+    pub(crate) fn calculate_sorted(&self, events: &[UsageEvent]) -> Vec<EventCostCalculation> {
+        let mut prices = HashMap::new();
+        events
+            .iter()
+            .map(|event| {
+                let at = event.timestamp_ms;
+                let key = (event.model.as_str(), event.service_tier);
+                let (until, price) = prices.entry(key).or_insert((i64::MIN, None));
+                if at >= *until {
+                    *until = self
+                        .find_rule(&event.model)
+                        .and_then(|rule| {
+                            rule.periods
+                                .iter()
+                                .flat_map(|p| [p.effective_from_ms, p.effective_to_ms])
+                                .chain([rule.fast_effective_from_ms])
+                                .chain(rule.ultrafast_tiers.iter().flat_map(|tier| {
+                                    [tier.effective_from_ms, tier.effective_to_ms]
+                                }))
+                                .flatten()
+                                .filter(|&date| date > at)
+                                .min()
+                        })
+                        .unwrap_or(i64::MAX);
+                    *price = self
+                        .resolve(&event.model, at, event.service_tier)
+                        .map(Arc::new);
+                }
+                self.calculate_with_price(event, price.clone())
+            })
+            .collect()
+    }
+
+    fn calculate_with_price(
+        &self,
+        ev: &UsageEvent,
+        resolved: Option<Arc<ResolvedPrice>>,
+    ) -> EventCostCalculation {
+        let (price, is_priced, is_estimated) = match resolved {
             Some(p) => (p, true, false),
             None => match ev.provider {
                 ProviderId::Antigravity => {
@@ -519,7 +564,7 @@ impl PricingCatalog {
                         long_context_input_multiplier: 1.0,
                         long_context_output_multiplier: 1.0,
                     };
-                    (est, false, true)
+                    (Arc::new(est), false, true)
                 }
                 ProviderId::Codex => {
                     return EventCostCalculation {

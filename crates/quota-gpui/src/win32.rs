@@ -370,10 +370,19 @@ mod imp {
     }
 
     pub fn set_window_rect(hwnd: isize, rect: ScreenRect, show: Option<bool>, activate: bool) {
+        let previous = window_rect(hwnd);
         let hwnd = hwnd as HWND;
         // SAFETY: hwnd is a live top-level Win32 window.
         unsafe {
             let mut flags = if activate { 0 } else { SWP_NOACTIVATE };
+            if let Some(previous) = previous {
+                if previous.width == rect.width && previous.height == rect.height {
+                    flags |= SWP_NOSIZE;
+                }
+                if previous.x == rect.x && previous.y == rect.y {
+                    flags |= SWP_NOMOVE;
+                }
+            }
             match show {
                 Some(true) => flags |= SWP_SHOWWINDOW,
                 Some(false) => flags |= SWP_HIDEWINDOW | SWP_NOACTIVATE,
@@ -704,6 +713,37 @@ mod imp {
         }
     }
 
+    pub type MainPlacement = windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
+
+    pub fn main_placement(hwnd: isize) -> Option<MainPlacement> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowPlacement;
+        // SAFETY: WINDOWPLACEMENT contains only integers, POINT and RECT fields.
+        let mut placement: MainPlacement = unsafe { std::mem::zeroed() };
+        placement.length = std::mem::size_of::<MainPlacement>() as u32;
+        // SAFETY: the window still exists and placement has the required size.
+        (unsafe { GetWindowPlacement(hwnd as HWND, &mut placement) } != 0).then_some(placement)
+    }
+
+    pub fn restore_placement(hwnd: isize, mut placement: MainPlacement) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPlacement, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WPF_RESTORETOMAXIMIZED,
+        };
+        // Use workspace coordinates throughout. Windows also corrects placements
+        // that would be off-screen after a monitor is removed.
+        let maximize = placement.showCmd == SW_SHOWMAXIMIZED as u32
+            || placement.flags & WPF_RESTORETOMAXIMIZED != 0;
+        placement.showCmd = if maximize {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNORMAL
+        } as u32;
+        placement.flags = 0;
+        // SAFETY: placement was read from our previous main window.
+        unsafe {
+            SetWindowPlacement(hwnd as HWND, &placement);
+        }
+    }
+
     pub fn set_main_window_rect(hwnd: isize, rect: ScreenRect) {
         // SAFETY: positions normal top-level window without forcing TOPMOST.
         unsafe {
@@ -726,6 +766,11 @@ mod imp {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            // A launcher can specify SW_HIDE for the first ShowWindow call.
+            // Opening the main panel is an explicit user action.
+            if windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) == 0 {
                 ShowWindow(hwnd, SW_SHOW);
             }
             SetForegroundWindow(hwnd);
@@ -889,6 +934,11 @@ mod imp {
     }
     pub fn sync_main_window_theme(_hwnd: isize, _dark_titlebar: bool) {}
     pub fn apply_main_window_icon(_hwnd: isize, _png_bytes: &[u8]) {}
+    pub type MainPlacement = ();
+    pub fn main_placement(_hwnd: isize) -> Option<MainPlacement> {
+        None
+    }
+    pub fn restore_placement(_hwnd: isize, _placement: MainPlacement) {}
     pub fn set_main_window_rect(_hwnd: isize, _rect: ScreenRect) {}
     pub fn show_main_window(_hwnd: isize) {}
     pub fn hide_main_window(_hwnd: isize) {}

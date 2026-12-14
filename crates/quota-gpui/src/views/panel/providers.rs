@@ -1008,7 +1008,13 @@ fn render_sessions_section(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().w(px(240.0)).child(view.session_search_input.clone()))
+                        .child(
+                            div().w(px(240.0)).child(
+                                view.session_search_input
+                                    .clone()
+                                    .expect("providers tab initialized"),
+                            ),
+                        )
                         .child(order_select),
                 ),
         )

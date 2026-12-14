@@ -548,6 +548,31 @@ fn codex_invalid_record_consumes_timing_and_late_http_timing_backfills_increment
         Some(resp_ts_secs * 1_000 + 500),
         "late HTTP timing row must incrementally backfill response_received_at_ms"
     );
+
+    // Reverse the arrival order. A new rollout needs the unchanged HTTP database
+    // after the cooldown, even if the process restarted before the deadline.
+    fs::remove_file(&rollout).unwrap();
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    provider.collect_automatic(&mut ledger, now_ms).unwrap();
+    fs::write(&rollout, rollout_lines).unwrap();
+    let first = provider
+        .collect_automatic(&mut ledger, now_ms + 5_000)
+        .unwrap();
+    assert_eq!(first.events[0].response_received_at_ms, None);
+    let mut restarted = CodexProvider::with_home(codex_home);
+    assert!(
+        !restarted
+            .collect_automatic(&mut ledger, now_ms + 29_999)
+            .unwrap()
+            .changed
+    );
+    let late = restarted
+        .collect_automatic(&mut ledger, now_ms + 30_000)
+        .unwrap();
+    assert_eq!(
+        late.events[0].response_received_at_ms,
+        Some(resp_ts_secs * 1_000 + 500)
+    );
 }
 
 #[test]

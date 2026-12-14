@@ -32,6 +32,15 @@ pub trait QuotaProvider: Send {
         now_ms: i64,
     ) -> Result<ProviderScanOutput>;
 
+    /// A watcher may coalesce expensive optional work. Explicit reads remain immediate.
+    fn collect_automatic(
+        &mut self,
+        ledger: &mut Ledger,
+        now_ms: i64,
+    ) -> Result<ProviderScanOutput> {
+        self.collect_incremental(ledger, now_ms)
+    }
+
     fn verify_and_collect(
         &mut self,
         ledger: &mut Ledger,

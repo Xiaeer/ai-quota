@@ -1,5 +1,6 @@
 use chrono::Utc;
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use quota_core::config::WindowCacheConfig;
 use quota_core::model::{AgyStatuslineState, CurrencyMode, DashboardViewModel, ProviderId};
 use quota_core::pricing::PriceOverrideEdit;
 
@@ -159,7 +160,7 @@ fn render_general_card(
     cx: &mut Context<MainPanelView>,
 ) -> gpui::Div {
     let draft = &view.draft;
-    let inputs = &view.settings_inputs;
+    let inputs = view.settings_inputs();
 
     let currency_opts = [
         SelectOption::new("both", "双币（USD + CNY）"),
@@ -517,7 +518,109 @@ fn render_general_card(
             ),
         ));
 
-    card.child(switches).child(dirs_section)
+    card.child(switches)
+        .child(render_window_cache_section(view, palette, cx))
+        .child(dirs_section)
+}
+
+fn render_window_cache_section(
+    view: &MainPanelView,
+    palette: &ThemePalette,
+    cx: &mut Context<MainPanelView>,
+) -> gpui::Div {
+    let cache = view.draft.desktop.window_cache;
+    let defaults = WindowCacheConfig::default();
+    let delay_select = |id: &'static str,
+                        selected: i32,
+                        default: i32,
+                        choices: &[i32],
+                        set: fn(&mut WindowCacheConfig, i32)| {
+        let options: Vec<_> = choices
+            .iter()
+            .map(|&seconds| {
+                let mut label = match seconds {
+                    -1 => "永不释放".to_owned(),
+                    0 => "立即释放".to_owned(),
+                    1..60 => format!("{seconds} 秒"),
+                    _ => format!("{} 分钟", seconds / 60),
+                };
+                if seconds == default {
+                    label.push_str("（默认）");
+                }
+                SelectOption::new(seconds.to_string(), label)
+            })
+            .collect();
+        let panel = cx.entity().downgrade();
+        render_select(
+            id,
+            &selected.to_string(),
+            &options,
+            view.is_select_open(id),
+            false,
+            140.0,
+            palette,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_select(id, cx);
+            }),
+            move |value, _, cx| {
+                if let Ok(seconds) = value.parse() {
+                    let _ = panel.update(cx, |this, cx| {
+                        set(&mut this.draft.desktop.window_cache, seconds);
+                        this.close_select(cx);
+                    });
+                }
+            },
+        )
+    };
+
+    div()
+        .w_full()
+        .border_t_1()
+        .border_color(palette.border_inner)
+        .pt(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .child("窗口内存管理"),
+        )
+        .child(two_col(
+            field_box(
+                "主面板延迟释放",
+                delay_select(
+                    "set-panel-cache",
+                    cache.panel_seconds,
+                    defaults.panel_seconds,
+                    &WindowCacheConfig::PANEL_OPTIONS,
+                    |cache, seconds| cache.panel_seconds = seconds,
+                ),
+                palette,
+            ),
+            field_box(
+                "快查延迟释放",
+                delay_select(
+                    "set-popover-cache",
+                    cache.popover_seconds,
+                    defaults.popover_seconds,
+                    &WindowCacheConfig::POPOVER_OPTIONS,
+                    |cache, seconds| cache.popover_seconds = seconds,
+                ),
+                palette,
+            ),
+        ))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(palette.text_secondary)
+                .child(
+                    "窗口隐藏后开始计时。延迟释放可加快重开，释放后仍保留页面状态和未保存的设置。",
+                ),
+        )
 }
 
 fn render_integrations_card(
@@ -528,7 +631,7 @@ fn render_integrations_card(
 ) -> gpui::Div {
     let pal = *palette;
     let draft = &view.draft;
-    let inputs = &view.settings_inputs;
+    let inputs = view.settings_inputs();
     let (statusline_busy, web_status) = {
         let s = view.store.read(cx);
         (s.statusline_busy, s.web_status.clone())
@@ -1007,7 +1110,7 @@ fn render_pricing_card(
     cx: &mut Context<MainPanelView>,
 ) -> gpui::Div {
     let pal = *palette;
-    let inputs = &view.settings_inputs;
+    let inputs = view.settings_inputs();
     let (rows, loading, preview_loading, saving, pricing_err) = {
         let s = view.store.read(cx);
         (
@@ -1244,7 +1347,7 @@ impl MainPanelView {
     pub fn submit_settings_save(&mut self, cx: &mut Context<Self>) {
         // Parse and validate every numeric text field explicitly so invalid drafts show a clear error.
         let fx_raw = self
-            .settings_inputs
+            .settings_inputs()
             .usd_to_cny
             .read(cx)
             .value()
@@ -1262,7 +1365,7 @@ impl MainPanelView {
         }
 
         let op_raw = self
-            .settings_inputs
+            .settings_inputs()
             .pill_idle_opacity
             .read(cx)
             .value()
@@ -1282,7 +1385,7 @@ impl MainPanelView {
         }
 
         let thr_raw = self
-            .settings_inputs
+            .settings_inputs()
             .low_quota_threshold
             .read(cx)
             .value()
@@ -1301,7 +1404,7 @@ impl MainPanelView {
         }
 
         let port_raw = self
-            .settings_inputs
+            .settings_inputs()
             .web_port
             .read(cx)
             .value()
@@ -1333,7 +1436,7 @@ impl MainPanelView {
         };
 
         let agy_custom = match parse_opt_monthly(
-            self.settings_inputs.agy_custom_monthly.read(cx).value(),
+            self.settings_inputs().agy_custom_monthly.read(cx).value(),
             "Antigravity ",
         ) {
             Ok(v) => v,
@@ -1344,7 +1447,7 @@ impl MainPanelView {
             }
         };
         let cdx_custom = match parse_opt_monthly(
-            self.settings_inputs.codex_custom_monthly.read(cx).value(),
+            self.settings_inputs().codex_custom_monthly.read(cx).value(),
             "Codex ",
         ) {
             Ok(v) => v,
@@ -1379,16 +1482,16 @@ impl MainPanelView {
         output_per_m: f64,
         cx: &mut Context<Self>,
     ) {
-        self.settings_inputs
+        self.settings_inputs()
             .override_model_id
             .update(cx, |i, cx| i.set_value(model_id.to_owned(), cx));
-        self.settings_inputs
+        self.settings_inputs()
             .override_input_per_m
             .update(cx, |i, cx| i.set_value(format!("{input_per_m}"), cx));
-        self.settings_inputs
+        self.settings_inputs()
             .override_cache_read_per_m
             .update(cx, |i, cx| i.set_value(format!("{cache_read_per_m}"), cx));
-        self.settings_inputs
+        self.settings_inputs()
             .override_output_per_m
             .update(cx, |i, cx| i.set_value(format!("{output_per_m}"), cx));
         cx.notify();
@@ -1399,7 +1502,7 @@ impl MainPanelView {
             return;
         }
         let model_id = self
-            .settings_inputs
+            .settings_inputs()
             .override_model_id
             .read(cx)
             .value()
@@ -1423,7 +1526,7 @@ impl MainPanelView {
             Ok(n)
         };
         let input = match parse_rate(
-            self.settings_inputs.override_input_per_m.read(cx).value(),
+            self.settings_inputs().override_input_per_m.read(cx).value(),
             "输入单价",
         ) {
             Ok(v) => v,
@@ -1436,7 +1539,7 @@ impl MainPanelView {
             }
         };
         let cache_read = match parse_rate(
-            self.settings_inputs
+            self.settings_inputs()
                 .override_cache_read_per_m
                 .read(cx)
                 .value(),
@@ -1452,7 +1555,10 @@ impl MainPanelView {
             }
         };
         let output = match parse_rate(
-            self.settings_inputs.override_output_per_m.read(cx).value(),
+            self.settings_inputs()
+                .override_output_per_m
+                .read(cx)
+                .value(),
             "输出单价",
         ) {
             Ok(v) => v,
