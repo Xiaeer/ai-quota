@@ -220,10 +220,11 @@ pub(crate) struct DashboardProjection {
 
 impl DashboardProjection {
     pub fn persist_archives(&self, ledger: &mut Ledger) -> Result<()> {
-        for (scope, record) in &self.archive_updates {
-            ledger.upsert_weekly_cycle_scoped(scope, record)?;
-        }
-        Ok(())
+        ledger.persist_cycles(
+            self.archive_updates
+                .iter()
+                .map(|(scope, row)| (scope.as_str(), row)),
+        )
     }
 }
 
@@ -393,13 +394,10 @@ fn build_provider_view(
         ProviderId::Codex => cfg.codex.monthly_subscription_usd(),
     };
 
-    let (events, snapshots) = if enabled {
-        (
-            ledger.load_usage_events_scoped(Some(provider), scope_key, None)?,
-            ledger.load_quota_snapshots_scoped(Some(provider), scope_key, None)?,
-        )
+    let snapshots = if enabled {
+        ledger.load_quota_snapshots_scoped(Some(provider), scope_key, None)?
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
     if provider == ProviderId::Antigravity {
         diagnostics.statusline_snapshot_at_ms = snapshots
@@ -589,9 +587,6 @@ fn build_provider_view(
         None => week_start_ms,
     };
 
-    // Precompute costs for every event once
-    let calcs = pricing.calculate_sorted(&events);
-
     // Aggregate windows, daily, weekly, models, sessions, sources
     let mut agg_5h = AggAcc::default();
     let mut agg_today = AggAcc::default();
@@ -603,8 +598,8 @@ fn build_provider_view(
     let mut daily_map: BTreeMap<NaiveDate, AggAcc> = BTreeMap::new();
     let mut weekly_map: BTreeMap<(i32, u32), (NaiveDate, AggAcc, BTreeSet<NaiveDate>)> =
         BTreeMap::new();
-    let mut source_map: HashMap<&str, (AggAcc, BTreeSet<&str>)> = HashMap::new();
-    let mut session_map: HashMap<&str, SessionAcc> = HashMap::new();
+    let mut source_map: HashMap<String, (AggAcc, BTreeSet<String>)> = HashMap::new();
+    let mut session_map: HashMap<String, SessionAcc> = HashMap::new();
 
     let mut week_events: Vec<&UsageEvent> = Vec::new();
     let mut rolling_7d_events: Vec<&UsageEvent> = Vec::new();
@@ -618,14 +613,101 @@ fn build_provider_view(
         .map(|s| s.bucket_id.as_str())
         .or_else(|| latest_5h.map(|s| s.bucket_id.as_str()));
 
-    for (idx, (ev, calc)) in events.iter().zip(calcs.iter()).enumerate() {
+    // Active windows and archive repair can require more than seven days.
+    // Include every fixed reset (with its alignment tolerance) and any legacy
+    // row that still needs hydration. Older data contributes only to summaries.
+    let mut detail_from = rolling_7d_start_ms
+        .min(week_start_ms)
+        .min(snap_week_start_ms)
+        .min(five_h_start_ms)
+        .min(today_start_ms)
+        .min(raw_archive_start_ms.saturating_sub(300_000));
+    for snap in &snapshots {
+        if snap.window_kind == WindowKind::Weekly && snap.bucket_id == archive_bucket_id {
+            if let Some(reset) = snap.reset_at_ms.filter(|r| *r > 86_400_000) {
+                detail_from = detail_from.min(reset.saturating_sub(WEEKLY_MS + 300_000));
+            }
+        }
+    }
+    for cycle in &existing_cycles {
+        if (missing_cycle_tokens(cycle) || cycle.models.is_empty()) && cycle.used_input_tokens > 0 {
+            detail_from = detail_from.min(cycle.cycle_start_ms);
+        }
+    }
+
+    let mut day = today_date;
+    let mut day_range = 0..0;
+    let mut summarize = |ev: &UsageEvent, calc: &EventCostCalculation| {
         agg_all.add(ev, calc);
+        if !day_range.contains(&ev.timestamp_ms) {
+            day = local_date_at(ev.timestamp_ms).unwrap_or(today_date);
+            // Derive the next local midnight rather than assuming 24-hour days.
+            day_range = ev.timestamp_ms
+                ..day
+                    .succ_opt()
+                    .and_then(local_midnight_ms)
+                    .unwrap_or(ev.timestamp_ms);
+        }
+        let local_date = day;
+        daily_map.entry(local_date).or_default().add(ev, calc);
 
-        let local_dt = DateTime::<Utc>::from_timestamp_millis(ev.timestamp_ms)
-            .unwrap_or_else(Utc::now)
-            .with_timezone(&Local);
-        let local_date = local_dt.date_naive();
+        let iso = local_date.iso_week();
+        let wk_start =
+            local_date - Duration::days(local_date.weekday().num_days_from_monday() as i64);
+        let wk_entry = weekly_map
+            .entry((iso.year(), iso.week()))
+            .or_insert_with(|| (wk_start, AggAcc::default(), BTreeSet::new()));
+        wk_entry.1.add(ev, calc);
+        wk_entry.2.insert(local_date);
 
+        let (source, ids) = if let Some(entry) = source_map.get_mut(&ev.source) {
+            entry
+        } else {
+            source_map.entry(ev.source.clone()).or_default()
+        };
+        source.add(ev, calc);
+        if !ids.contains(&ev.session_id) {
+            ids.insert(ev.session_id.clone());
+        }
+
+        let sess = if let Some(session) = session_map.get_mut(&ev.session_id) {
+            session
+        } else {
+            session_map
+                .entry(ev.session_id.clone())
+                .or_insert_with(|| SessionAcc {
+                    source: ev.source.clone(),
+                    title: ev.session_title.clone(),
+                    first_at_ms: ev.timestamp_ms,
+                    last_at_ms: ev.timestamp_ms,
+                    model_counts: HashMap::new(),
+                    agg: AggAcc::default(),
+                })
+        };
+        if sess.title.is_none() && ev.session_title.is_some() {
+            sess.title = ev.session_title.clone();
+        }
+        sess.first_at_ms = sess.first_at_ms.min(ev.timestamp_ms);
+        sess.last_at_ms = sess.last_at_ms.max(ev.timestamp_ms);
+        if let Some(count) = sess.model_counts.get_mut(&ev.model) {
+            *count += 1;
+        } else {
+            sess.model_counts.insert(ev.model.clone(), 1);
+        }
+        sess.agg.add(ev, calc);
+    };
+    let events = if enabled {
+        ledger.projection_events(provider, scope_key, detail_from, |batch| {
+            for (ev, calc) in batch.iter().zip(pricing.calculate_sorted(batch)) {
+                summarize(ev, &calc);
+            }
+        })?
+    } else {
+        Vec::new()
+    };
+    let calcs = pricing.calculate_sorted(&events);
+    for (idx, (ev, calc)) in events.iter().zip(calcs.iter()).enumerate() {
+        summarize(ev, calc);
         let belongs_primary = event_belongs_to_account(ev, primary_bucket_id);
 
         if ev.timestamp_ms >= five_h_start_ms && ev.timestamp_ms <= future_leeway_ms {
@@ -658,41 +740,6 @@ fn build_provider_view(
             rolling_7d_events.push(ev);
             events_7d_idx.push(idx);
         }
-
-        daily_map.entry(local_date).or_default().add(ev, calc);
-
-        let iso = local_date.iso_week();
-        let wk_start =
-            local_date - Duration::days(local_date.weekday().num_days_from_monday() as i64);
-        let wk_entry = weekly_map
-            .entry((iso.year(), iso.week()))
-            .or_insert_with(|| (wk_start, AggAcc::default(), BTreeSet::new()));
-        wk_entry.1.add(ev, calc);
-        wk_entry.2.insert(local_date);
-
-        let src_entry = source_map
-            .entry(&ev.source)
-            .or_insert_with(|| (AggAcc::default(), BTreeSet::new()));
-        src_entry.0.add(ev, calc);
-        src_entry.1.insert(&ev.session_id);
-
-        let sess = session_map
-            .entry(&ev.session_id)
-            .or_insert_with(|| SessionAcc {
-                source: ev.source.clone(),
-                title: ev.session_title.clone(),
-                first_at_ms: ev.timestamp_ms,
-                last_at_ms: ev.timestamp_ms,
-                model_counts: HashMap::new(),
-                agg: AggAcc::default(),
-            });
-        if sess.title.is_none() && ev.session_title.is_some() {
-            sess.title = ev.session_title.clone();
-        }
-        sess.first_at_ms = sess.first_at_ms.min(ev.timestamp_ms);
-        sess.last_at_ms = sess.last_at_ms.max(ev.timestamp_ms);
-        *sess.model_counts.entry(&ev.model).or_insert(0) += 1;
-        sess.agg.add(ev, calc);
     }
 
     let win_5h = agg_5h.finish(usd_to_cny);
@@ -1020,7 +1067,7 @@ fn build_provider_view(
             }
         });
 
-    if let Some(update) = active_archive_update {
+    if let Some(update) = active_archive_update.filter(|row| Some(row) != existing_active_cycle) {
         provider_archive_updates.push(update);
     }
 
@@ -1203,11 +1250,11 @@ fn build_provider_view(
                 .model_counts
                 .into_iter()
                 .max_by(|(a, count_a), (b, count_b)| count_a.cmp(count_b).then_with(|| b.cmp(a)))
-                .map(|(m, _)| m.to_owned())
+                .map(|(m, _)| m)
                 .unwrap_or_else(|| "unknown".to_string());
             let v = acc.agg.finish(usd_to_cny);
             SessionSummaryView {
-                session_id: session_id.to_owned(),
+                session_id,
                 provider,
                 source: acc.source,
                 title: acc.title,
@@ -1231,7 +1278,7 @@ fn build_provider_view(
         .map(|(source, (acc, sess_ids))| {
             let v = acc.finish(usd_to_cny);
             SourceSummaryView {
-                source: source.to_owned(),
+                source,
                 sessions: sess_ids.len(),
                 requests: v.requests,
                 total_tokens: v.total_tokens,
@@ -1409,10 +1456,7 @@ pub(crate) fn archive_completed_cycles_before_prune(
         usage_since,
         now_ms,
     );
-    for rec in &updates {
-        ledger.upsert_weekly_cycle_scoped(scope_key, rec)?;
-    }
-    Ok(())
+    ledger.persist_cycles(updates.iter().map(|row| (scope_key, row)))
 }
 
 /// Archives completed, expired, or superseded (early-reset) fixed-window weekly cycles present
@@ -1703,13 +1747,7 @@ fn hydrate_legacy_cycle_details(
 ) -> Vec<WeeklyCycleRecord> {
     let mut persisted = Vec::new();
     for cycle in cycles.iter_mut() {
-        let missing_tokens = cycle.used_total_tokens.is_none()
-            || cycle.requests.is_none()
-            || cycle.used_uncached_input_tokens.is_none()
-            || cycle.used_cache_read_tokens.is_none()
-            || cycle.used_cache_write_tokens.is_none()
-            || cycle.used_output_tokens.is_none()
-            || cycle.used_reasoning_tokens.is_none();
+        let missing_tokens = missing_cycle_tokens(cycle);
         let missing_models = cycle.models.is_empty();
         if (!missing_tokens && !missing_models) || cycle.used_input_tokens == 0 {
             continue;
@@ -1774,7 +1812,7 @@ fn summarize_cycle_models(
         total_tokens: u64,
         cost_usd: f64,
     }
-    let mut groups: HashMap<(String, ServiceTier), ModelAcc> = HashMap::new();
+    let mut groups: HashMap<(&str, ServiceTier), ModelAcc> = HashMap::new();
     let mut total_cost = 0.0f64;
     let mut total_tokens_all = 0u64;
     for &idx in indices {
@@ -1785,24 +1823,22 @@ fn summarize_cycle_models(
         } else {
             ev.service_tier
         };
-        let display_name = calc
-            .resolved
-            .as_ref()
-            .map(|p| p.display_name.clone())
-            .unwrap_or_else(|| ev.model.clone());
         let ev_tokens = ev.total_tokens();
         total_cost += calc.total_usd;
         total_tokens_all = total_tokens_all.saturating_add(ev_tokens);
-        let entry = groups
-            .entry((ev.model.clone(), tier))
-            .or_insert_with(|| ModelAcc {
-                model_id: ev.model.clone(),
-                display_name,
-                service_tier: tier,
-                requests: 0,
-                total_tokens: 0,
-                cost_usd: 0.0,
-            });
+        let entry = groups.entry((&ev.model, tier)).or_insert_with(|| ModelAcc {
+            model_id: ev.model.clone(),
+            display_name: calc
+                .resolved
+                .as_ref()
+                .map(|p| &p.display_name)
+                .unwrap_or(&ev.model)
+                .clone(),
+            service_tier: tier,
+            requests: 0,
+            total_tokens: 0,
+            cost_usd: 0.0,
+        });
         entry.requests += 1;
         entry.total_tokens = entry.total_tokens.saturating_add(ev_tokens);
         entry.cost_usd += calc.total_usd;
@@ -1908,12 +1944,22 @@ fn build_tps_timelines(
     timelines
 }
 
-struct SessionAcc<'a> {
+fn missing_cycle_tokens(cycle: &WeeklyCycleRecord) -> bool {
+    cycle.used_total_tokens.is_none()
+        || cycle.requests.is_none()
+        || cycle.used_uncached_input_tokens.is_none()
+        || cycle.used_cache_read_tokens.is_none()
+        || cycle.used_cache_write_tokens.is_none()
+        || cycle.used_output_tokens.is_none()
+        || cycle.used_reasoning_tokens.is_none()
+}
+
+struct SessionAcc {
     source: String,
     title: Option<String>,
     first_at_ms: i64,
     last_at_ms: i64,
-    model_counts: HashMap<&'a str, u64>,
+    model_counts: HashMap<String, u64>,
     agg: AggAcc,
 }
 
@@ -1924,12 +1970,11 @@ fn event_belongs_to_account(ev: &UsageEvent, primary_bucket_id: Option<&str>) ->
     let Some(target) = primary_bucket_id else {
         return true;
     };
-    let t_low = target.to_ascii_lowercase();
-    let target_is_account = t_low == "codex" || t_low == "premium";
-    ev.limit_ids.iter().any(|lid| {
-        let l = lid.to_ascii_lowercase();
-        l == t_low || (target_is_account && (l == "codex" || l == "premium"))
-    })
+    let account = |id: &str| id.eq_ignore_ascii_case("codex") || id.eq_ignore_ascii_case("premium");
+    let target_is_account = account(target);
+    ev.limit_ids
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(target) || (target_is_account && account(id)))
 }
 
 fn build_quota_card(

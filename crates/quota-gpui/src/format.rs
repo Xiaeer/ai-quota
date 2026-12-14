@@ -387,6 +387,7 @@ pub fn anti_nerf_label(status: AntiNerfStatus) -> &'static str {
 }
 
 /// Validates that an external URL is strictly HTTPS or local 127.0.0.1 HTTP with no userinfo.
+#[cfg(any(feature = "panels", test))]
 pub fn validate_external_url(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     let (scheme, rest) = trimmed

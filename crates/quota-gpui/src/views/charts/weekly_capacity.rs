@@ -19,7 +19,7 @@ const PAD_LEFT: f32 = 56.0;
 const PAD_RIGHT: f32 = 58.0;
 const PAD_TOP: f32 = 14.0;
 const PAD_BOTTOM: f32 = 30.0;
-const CHART_HEIGHT: f32 = 256.0;
+pub const CHART_HEIGHT: f32 = 256.0;
 
 pub fn cycle_unit_price_per_m(pt: &WeeklyCyclePoint) -> Option<f64> {
     let tok = pt.used_total_tokens?;

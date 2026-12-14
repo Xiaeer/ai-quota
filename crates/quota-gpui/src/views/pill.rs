@@ -15,6 +15,7 @@ pub struct PillView {
     drag_origin: Option<Point<Pixels>>,
     drag_started: bool,
     last_window_hovered: bool,
+    rendered_at_ms: i64,
 }
 
 impl PillView {
@@ -25,6 +26,39 @@ impl PillView {
             drag_origin: None,
             drag_started: false,
             last_window_hovered: false,
+            rendered_at_ms: 0,
+        }
+    }
+
+    // Keep the native hover fallback for drag/menu tracking, but avoid
+    // scheduling a GPUI frame when every visible time-dependent value matches.
+    pub fn refresh_clock(&self, window: &Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let now = Utc::now().timestamp_millis();
+        let old = self.rendered_at_ms;
+        let tps = store.config.desktop.pill_mode == "quota-tps";
+        let changed = store.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.pill.providers.iter().any(|badge| {
+                let before = seconds_until(badge.reset_at_ms, old);
+                let after = seconds_until(badge.reset_at_ms, now);
+                if (before == Some(0)) != (after == Some(0)) {
+                    return true;
+                }
+                if store.pill_docked {
+                    return false;
+                }
+                if tps && badge.last_tps.is_some() {
+                    return is_old_tps(badge.last_tps_at_ms, old)
+                        != is_old_tps(badge.last_tps_at_ms, now);
+                }
+                let countdown = tps
+                    || (badge.freshness == FreshnessState::Live
+                        && badge.tone == PillHealthTone::Danger);
+                countdown && before.map(clock_bucket) != after.map(clock_bucket)
+            })
+        });
+        if changed || self.last_window_hovered != crate::platform::window_hovered(window) {
+            cx.notify();
         }
     }
 
@@ -102,6 +136,16 @@ impl PillView {
     }
 }
 
+// Match format_duration_short, including changes between units.
+fn clock_bucket(seconds: i64) -> (i64, i64) {
+    let unit = match seconds {
+        86_400.. => 3600,
+        60.. => 60,
+        _ => 1,
+    };
+    (unit, seconds / unit)
+}
+
 impl Render for PillView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Window-level hover also handles mouse leave during native drag and menu tracking.
@@ -122,6 +166,7 @@ impl Render for PillView {
         let idle_opacity = store.config.desktop.pill_idle_opacity.clamp(0.15, 1.0) as f32;
         let opacity = if hovered { 1.0 } else { idle_opacity };
         let now_ms = Utc::now().timestamp_millis();
+        self.rendered_at_ms = now_ms;
 
         let providers = store
             .snapshot

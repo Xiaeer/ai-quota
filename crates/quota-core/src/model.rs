@@ -290,7 +290,7 @@ pub struct WeeklyCycleModelShare {
     pub token_share_pct: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeeklyCycleRecord {
     pub provider: ProviderId,
@@ -1007,4 +1007,12 @@ pub struct PricingDiffReport {
     pub proposed_toml: Option<String>,
     #[serde(default)]
     pub file_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebServerStatus {
+    pub running: bool,
+    pub port: u16,
+    pub url: Option<String>,
 }

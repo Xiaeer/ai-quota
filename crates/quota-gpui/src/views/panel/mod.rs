@@ -4,12 +4,9 @@ pub mod providers;
 pub mod radar;
 pub mod settings;
 
-use std::cell::Cell;
-use std::rc::Rc;
-
 use gpui::{
-    div, img, prelude::*, px, AnyElement, Bounds, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, ObjectFit, Pixels, SharedString, Window,
+    div, img, prelude::*, px, AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, ObjectFit, SharedString, Window,
 };
 use quota_core::model::{CurrencyMode, ProviderId, ServiceTier};
 use quota_core::AppConfig;
@@ -117,17 +114,11 @@ pub struct MainPanelView {
     // Tab 2: Radar & TPS
     pub radar_provider: ProviderId,
     pub capacity_right_metric: CapacityRightMetric,
-    pub capacity_hover_idx: Option<usize>,
-    pub capacity_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
+    radar_plots: radar::RadarPlots,
     pub expanded_cycle_key: Option<String>,
     cycle_list: gpui::ListState,
     pub tps_model_id: Option<String>,
     pub tps_tier: Option<ServiceTier>,
-    pub tps_hover_idx: Option<usize>,
-    pub tps_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub heatmap_hover: Option<(usize, usize)>,
-    heatmap_grid: Option<Rc<super::charts::daily_heatmap::HeatmapGrid>>,
-    pub heatmap_plot_bounds: Rc<Cell<Bounds<Pixels>>>,
     // Tab 3: Providers & Sessions
     pub providers_tab_provider: ProviderId,
     pub expanded_model_key: Option<String>,
@@ -192,17 +183,11 @@ impl MainPanelView {
             open_select: None,
             radar_provider: ProviderId::Antigravity,
             capacity_right_metric: CapacityRightMetric::Tokens,
-            capacity_hover_idx: None,
-            capacity_plot_bounds: Rc::new(Cell::new(Bounds::default())),
+            radar_plots: Default::default(),
             expanded_cycle_key: None,
             cycle_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(80.0)),
             tps_model_id: None,
             tps_tier: None,
-            tps_hover_idx: None,
-            tps_plot_bounds: Rc::new(Cell::new(Bounds::default())),
-            heatmap_hover: None,
-            heatmap_grid: None,
-            heatmap_plot_bounds: Rc::new(Cell::new(Bounds::default())),
             providers_tab_provider: ProviderId::Antigravity,
             expanded_model_key: None,
             session_order: SessionOrder::Cost,
@@ -224,7 +209,24 @@ impl MainPanelView {
         }
     }
 
+    pub fn release_caches(&mut self, cx: &mut Context<Self>) {
+        self.radar_plots = Default::default();
+        self.session_revision = None;
+        self.store.update(cx, |store, _| {
+            // Discard late responses from the destroyed window. The next
+            // visible provider tab refreshes the selected session and page.
+            store.alloc_request_id();
+            if !store.pricing_loading {
+                store.effective_pricing = Default::default();
+                store.pricing_revision = None;
+            }
+        });
+    }
+
     pub fn attach_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab == PanelTab::Settings {
+            self.ensure_pricing(cx);
+        }
         let focus_for_act = self.focus_handle.clone();
         cx.observe_window_activation(window, move |_, window, cx| {
             if window.is_window_active() && !focus_for_act.is_focused(window) {
@@ -384,25 +386,31 @@ impl MainPanelView {
             self.settings_inputs = Some(inputs);
             self.input_theme.clear();
         }
+        if tab != PanelTab::Radar {
+            self.radar_plots = Default::default();
+        }
         self.active_tab = tab;
         self.open_select = None;
         self.confirm_delete = None;
         self.refresh_open_session(cx);
         if tab == PanelTab::Settings {
-            let need = self.store.update(cx, |s, _| {
-                if (s.pricing_revision.is_none() || s.pricing_error.is_some()) && !s.pricing_loading
-                {
-                    s.pricing_loading = true;
-                    true
-                } else {
-                    false
-                }
-            });
-            if need {
-                self.store.read(cx).send(HostCommand::LoadEffectivePricing);
-            }
+            self.ensure_pricing(cx);
         }
         cx.notify();
+    }
+
+    fn ensure_pricing(&self, cx: &mut Context<Self>) {
+        let need = self.store.update(cx, |s, _| {
+            if (s.pricing_revision.is_none() || s.pricing_error.is_some()) && !s.pricing_loading {
+                s.pricing_loading = true;
+                true
+            } else {
+                false
+            }
+        });
+        if need {
+            self.store.read(cx).send(HostCommand::LoadEffectivePricing);
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

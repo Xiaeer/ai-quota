@@ -10,6 +10,7 @@ mod state;
 mod theme;
 mod tray;
 mod views;
+#[cfg(feature = "panels")]
 #[path = "../../quota-desktop/src/web_server.rs"]
 mod web_server;
 
@@ -82,6 +83,8 @@ fn main() {
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
         .enable_all()
         .build()
         .expect("初始化 Tokio 运行时失败");

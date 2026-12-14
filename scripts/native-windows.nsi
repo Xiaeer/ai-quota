@@ -18,6 +18,8 @@ AllowSkipFiles off
 !define LEGACY "ai-quota-desktop.exe"
 !define CLI "ai-quota-cli.exe"
 !define DESKTOP_LINK "$DESKTOP\${PRODUCT}.lnk"
+!define START_LINK "$SMPROGRAMS\${PRODUCT}.lnk"
+!define APP_ICON "ai-quota-${ICON_ID}.ico"
 !define APPKEY "Software\aiquota\${PRODUCT}"
 !define UNINSTALLKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT}"
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -53,7 +55,8 @@ Page custom ChooseEdition SaveEdition
 
 Var BusyFile
 Var AppProcess
-Var DesktopTarget
+Var LinkTarget
+Var MigrateLegacy
 Var Edition
 Var CombinedSize
 Var FullRadio
@@ -261,30 +264,63 @@ FunctionEnd
   !endif
 !macroend
 
+!macro NotifyShortcut link
+  ; SHCNE_UPDATEITEM and SHCNF_PATHW. Only invalidate the affected link.
+  System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x0005, w "${link}", p 0)'
+!macroend
+
+!macro CreateAppShortcut link
+  CreateShortCut "${link}" "$INSTDIR\${APP}" "" "$INSTDIR\${APP_ICON}" 0
+  !insertmacro NotifyShortcut "${link}"
+!macroend
+
 Function CreateDesktopShortcut
   ${IfNot} ${FileExists} "${DESKTOP_LINK}"
-    CreateShortCut "${DESKTOP_LINK}" "$INSTDIR\${APP}"
+    !insertmacro CreateAppShortcut "${DESKTOP_LINK}"
   ${EndIf}
 FunctionEnd
 
-; Only migrate or remove links that point to this installation.
-!macro ReadDesktopTarget
-  StrCpy $DesktopTarget ""
-  ${If} ${FileExists} "${DESKTOP_LINK}"
+; Refresh only links owned by this install. Saving the loaded link preserves
+; its arguments, working directory, hotkey and other user settings.
+!macro SyncExistingShortcut link
+  StrCpy $LinkTarget ""
+  ${If} ${FileExists} "${link}"
     !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r4 ""
     ${If} $4 P<> 0
       ${IUnknown::QueryInterface} $4 '("${IID_IPersistFile}", .r5)'
       ${If} $5 P<> 0
-        ${IPersistFile::Load} $5 '("${DESKTOP_LINK}", ${STGM_READ}).r6'
+        ${IPersistFile::Load} $5 '("${link}", ${STGM_READ}).r6'
         ${If} $6 = 0
           ${IShellLink::GetPath} $4 '(.r7, ${NSIS_MAX_STRLEN}, 0, 4).r6' ; SLGP_RAWPATH
           ${If} $6 = 0
-            StrCpy $DesktopTarget $7
+            StrCpy $LinkTarget $7
+            !ifndef __UNINSTALL__
+              ${If} $MigrateLegacy == 1
+              ${AndIf} $LinkTarget == "$INSTDIR\${LEGACY}"
+                ${IShellLink::SetPath} $4 '("$INSTDIR\${APP}").r6'
+                ${If} $6 = 0
+                  StrCpy $LinkTarget "$INSTDIR\${APP}"
+                ${EndIf}
+              ${EndIf}
+              ${If} $LinkTarget == "$INSTDIR\${APP}"
+                ${IShellLink::SetIconLocation} $4 '("$INSTDIR\${APP_ICON}", 0).r6'
+                ${If} $6 = 0
+                  ${IPersistFile::Save} $5 '("${link}", 1).r6'
+                ${EndIf}
+              ${EndIf}
+            !endif
           ${EndIf}
         ${EndIf}
         ${IUnknown::Release} $5 ""
       ${EndIf}
       ${IUnknown::Release} $4 ""
+    ${EndIf}
+    ${If} $LinkTarget == "$INSTDIR\${APP}"
+      !ifdef __UNINSTALL__
+        Delete "${link}"
+      !else
+        !insertmacro NotifyShortcut "${link}"
+      !endif
     ${EndIf}
   ${EndIf}
 !macroend
@@ -314,19 +350,17 @@ Section "AI Quota"
     File "${RELEASE_DIR}\${APP}"
   ${EndIf}
   File "${RELEASE_DIR}\${CLI}"
+  File /oname=${APP_ICON} "${MUI_ICON}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ${If} $0 == $INSTDIR
   ${AndIf} $2 == "${LEGACY}"
-    !insertmacro ReadDesktopTarget
+    StrCpy $MigrateLegacy 1
     ClearErrors
     Delete "$INSTDIR\${LEGACY}"
     ${If} ${Errors}
       MessageBox MB_ICONSTOP|MB_OK "$(CloseApp)" /SD IDOK
       Abort
-    ${EndIf}
-    ${If} $DesktopTarget == "$INSTDIR\${LEGACY}"
-      CreateShortCut "${DESKTOP_LINK}" "$INSTDIR\${APP}"
     ${EndIf}
     ; Old autostart entries may be quoted or have a trailing space.
     ReadRegStr $3 HKCU "${RUNKEY}" "${PRODUCT}"
@@ -338,13 +372,30 @@ Section "AI Quota"
     ${EndIf}
   ${EndIf}
 
-  CreateShortCut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\${APP}"
+  !insertmacro SyncExistingShortcut "${DESKTOP_LINK}"
+  ${If} ${FileExists} "${START_LINK}"
+    !insertmacro SyncExistingShortcut "${START_LINK}"
+  ${Else}
+    !insertmacro CreateAppShortcut "${START_LINK}"
+  ${EndIf}
+
+  ; The ICO name changes only when the artwork changes, avoiding stale shell
+  ; cache entries. Never interpret registry contents as an arbitrary path.
+  ClearErrors
+  ReadRegDWORD $R0 HKCU "${APPKEY}" "IconId"
+  ${IfNot} ${Errors}
+    IntFmt $R0 "%08x" $R0
+    ${If} $R0 != "${ICON_ID}"
+      Delete "$INSTDIR\ai-quota-$R0.ico"
+    ${EndIf}
+  ${EndIf}
+  WriteRegDWORD HKCU "${APPKEY}" "IconId" 0x${ICON_ID}
   WriteRegStr HKCU "${APPKEY}" "" "$INSTDIR"
   WriteRegStr HKCU "${APPKEY}" "Edition" "$Edition"
   WriteRegStr HKCU "${UNINSTALLKEY}" "MainBinaryName" "${APP}"
   WriteRegStr HKCU "${UNINSTALLKEY}" "DisplayName" "${PRODUCT}"
   WriteRegStr HKCU "${UNINSTALLKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTALLKEY}" "DisplayIcon" '"$INSTDIR\${APP}"'
+  WriteRegStr HKCU "${UNINSTALLKEY}" "DisplayIcon" '"$INSTDIR\${APP_ICON}"'
   WriteRegStr HKCU "${UNINSTALLKEY}" "Publisher" "aiquota"
   WriteRegStr HKCU "${UNINSTALLKEY}" "InstallLocation" '"$INSTDIR"'
   WriteRegStr HKCU "${UNINSTALLKEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
@@ -362,16 +413,14 @@ Section "Uninstall"
   ${EndIf}
   ReadRegStr $0 HKCU "${APPKEY}" ""
   ${If} $0 == $INSTDIR
-    Delete "$SMPROGRAMS\${PRODUCT}.lnk"
-    !insertmacro ReadDesktopTarget
-    ${If} $DesktopTarget == "$INSTDIR\${APP}"
-      Delete "${DESKTOP_LINK}"
-    ${EndIf}
+    !insertmacro SyncExistingShortcut "${START_LINK}"
+    !insertmacro SyncExistingShortcut "${DESKTOP_LINK}"
     DeleteRegKey HKCU "${UNINSTALLKEY}"
     DeleteRegKey HKCU "${APPKEY}"
   ${EndIf}
   Delete "$INSTDIR\${APP}"
   Delete "$INSTDIR\${CLI}"
+  Delete "$INSTDIR\${APP_ICON}"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

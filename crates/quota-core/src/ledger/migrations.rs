@@ -13,6 +13,18 @@ use super::{quota_snapshot_from_row, Ledger, DEFAULT_SCOPE_KEY, QUOTA_SNAPSHOT_C
 
 const SCOPED_SCHEMA_VERSION: &str = "scoped_schema_v1";
 
+// Partial indexes normally contain no rows. They also detect legacy data
+// imported after an upgrade, without row triggers on the scan hot path.
+const OLD_ID: &str = "scope_key NOT IN ('default', 'legacy-ambiguous')
+    AND ((provider = 'codex' AND substr(id,1,4) = 'cdx:')
+      OR (provider = 'antigravity' AND substr(id,1,4) = 'agy:'))
+    AND substr(id,5,length(scope_key)+1) <> (scope_key || ':')";
+const OLD_TITLE: &str = "provider = 'antigravity' AND session_title IS NOT NULL";
+const OLD_STATE: &str = r#"provider = 'antigravity' AND (
+    instr(parser_state_json, '"title"') > 0
+    OR instr(replace(parser_state_json, '"sessionTitle":null', ''), '"sessionTitle"') > 0
+    OR instr(replace(parser_state_json, '"session_title":null', ''), '"session_title"') > 0)"#;
+
 impl Ledger {
     pub(super) fn init_schema(&mut self) -> Result<()> {
         self.conn.execute_batch(
@@ -141,8 +153,7 @@ impl Ledger {
                 ON scan_checkpoints(provider, scope_key);
             ",
         )?;
-        self.scrub_legacy_antigravity_prompt_titles()?;
-        self.heal_unscoped_ids_in_scoped_rows()?;
+        self.repair_legacy_rows()?;
         self.quarantine_partially_migrated_default_shared_rows()?;
         self.backfill_empty_archive_plan_tiers()?;
         Ok(())
@@ -249,14 +260,12 @@ impl Ledger {
             ("used_reasoning_tokens", "INTEGER"),
             ("models_json", "TEXT"),
         ];
-        let mut any_missing = false;
-        for (col, _) in EXTRA_COLUMNS {
-            if table_column_pk(&self.conn, "weekly_cycle_archive", col)?.is_none() {
-                any_missing = true;
-                break;
-            }
-        }
-        if !any_missing {
+        let existing = self
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('weekly_cycle_archive')")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        if EXTRA_COLUMNS.iter().all(|(col, _)| existing.contains(*col)) {
             return Ok(());
         }
         let tx = self
@@ -273,63 +282,61 @@ impl Ledger {
         Ok(())
     }
 
+    /// Older binaries can still write the same database. Only legacy-shaped
+    /// inserts/updates invalidate the marker, even after a downgrade or import.
+    fn repair_legacy_rows(&mut self) -> Result<()> {
+        let mut dirty = false;
+        for (index, table, predicate) in [
+            ("idx_legacy_event_id", "usage_events", OLD_ID),
+            ("idx_legacy_snapshot_id", "quota_snapshots", OLD_ID),
+            ("idx_legacy_title", "usage_events", OLD_TITLE),
+            ("idx_legacy_state", "scan_checkpoints", OLD_STATE),
+        ] {
+            self.conn.execute_batch(&format!(
+                "CREATE INDEX IF NOT EXISTS {index} ON {table}(provider) WHERE {predicate}"
+            ))?;
+            if !dirty {
+                dirty = self.conn.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} INDEXED BY {index} WHERE {predicate})"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )?;
+            }
+        }
+        if !dirty {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::scrub_legacy_antigravity_prompt_titles(&tx)?;
+        Self::heal_unscoped_ids_in_scoped_rows(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Idempotently repairs legacy unscoped IDs (`cdx:<hash>`, `cdx:q:<hash>`, `agy:<conv>:...`)
     /// that were already moved into a scoped `scope_key` by an earlier migration revision.
     /// Runs independently of whether `'default'` still has rows: if the canonical scoped ID
     /// already exists (e.g., from scanning `archived_sessions`), the obsolete duplicate is deleted;
     /// otherwise the row is re-keyed in place so future archived scans deduplicate cleanly.
-    fn heal_unscoped_ids_in_scoped_rows(&mut self) -> Result<()> {
-        let legacy_ev_rows: Vec<(String, String, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, provider, scope_key FROM usage_events
-                 WHERE scope_key NOT IN ('default', 'legacy-ambiguous')
-                   AND (
-                       (provider = 'codex' AND id LIKE 'cdx:%' AND id NOT LIKE ('cdx:' || scope_key || ':%'))
-                       OR
-                       (provider = 'antigravity' AND id LIKE 'agy:%' AND id NOT LIKE ('agy:' || scope_key || ':%'))
-                   )",
-            )?;
-            let mapped = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .flatten()
-                .collect();
-            mapped
+    fn heal_unscoped_ids_in_scoped_rows(tx: &Connection) -> Result<()> {
+        let load_legacy = |table: &str| -> rusqlite::Result<Vec<(String, String, String)>> {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, provider, scope_key FROM {table} WHERE {OLD_ID}"
+            ))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
         };
-
-        let legacy_snap_rows: Vec<(String, String, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, provider, scope_key FROM quota_snapshots
-                 WHERE scope_key NOT IN ('default', 'legacy-ambiguous')
-                   AND (
-                       (provider = 'codex' AND id LIKE 'cdx:%' AND id NOT LIKE ('cdx:' || scope_key || ':%'))
-                       OR
-                       (provider = 'antigravity' AND id LIKE 'agy:%' AND id NOT LIKE ('agy:' || scope_key || ':%'))
-                   )",
-            )?;
-            let mapped = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .flatten()
-                .collect();
-            mapped
-        };
+        let legacy_ev_rows = load_legacy("usage_events")?;
+        let legacy_snap_rows = load_legacy("quota_snapshots")?;
 
         if legacy_ev_rows.is_empty() && legacy_snap_rows.is_empty() {
             return Ok(());
         }
 
-        let tx = self.conn.transaction()?;
         {
             let mut has_ev = tx.prepare("SELECT 1 FROM usage_events WHERE id = ?1")?;
             let mut del_ev = tx.prepare("DELETE FROM usage_events WHERE id = ?1")?;
@@ -373,7 +380,6 @@ impl Ledger {
                 }
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -784,31 +790,23 @@ impl Ledger {
     /// Permanently scrubs any legacy Antigravity `USER_INPUT` prompt titles persisted by older
     /// schema versions in `usage_events.session_title` and anywhere inside
     /// `scan_checkpoints.parser_state_json` (including nested `pending_timing.event.sessionTitle`).
-    fn scrub_legacy_antigravity_prompt_titles(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE usage_events SET session_title = NULL WHERE provider = 'antigravity' AND session_title IS NOT NULL",
+    fn scrub_legacy_antigravity_prompt_titles(conn: &Connection) -> Result<()> {
+        conn.execute(
+            &format!("UPDATE usage_events SET session_title = NULL WHERE {OLD_TITLE}"),
             [],
         )?;
 
-        let mut stmt = self.conn.prepare(
-            "SELECT key, parser_state_json FROM scan_checkpoints
-             WHERE provider = 'antigravity'
-               AND (
-                   parser_state_json LIKE '%\"title\"%'
-                   OR parser_state_json LIKE '%\"sessionTitle\"%'
-                   OR parser_state_json LIKE '%\"session_title\"%'
-               )",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT key, parser_state_json FROM scan_checkpoints WHERE {OLD_STATE}"
+        ))?;
         let rows: Vec<(String, String)> = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .flatten()
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
 
         if !rows.is_empty() {
-            let mut upd = self
-                .conn
-                .prepare("UPDATE scan_checkpoints SET parser_state_json = ?1 WHERE key = ?2")?;
+            let mut upd =
+                conn.prepare("UPDATE scan_checkpoints SET parser_state_json = ?1 WHERE key = ?2")?;
             for (key, raw) in rows {
                 let cleaned = match serde_json::from_str::<serde_json::Value>(&raw) {
                     Ok(mut v) => {

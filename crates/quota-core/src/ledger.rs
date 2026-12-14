@@ -103,6 +103,30 @@ impl Ledger {
         scope_key: &str,
         rec: &WeeklyCycleRecord,
     ) -> Result<()> {
+        Self::write_weekly_cycle(&self.conn, scope_key, rec)
+    }
+
+    pub(crate) fn persist_cycles<'a>(
+        &mut self,
+        records: impl Iterator<Item = (&'a str, &'a WeeklyCycleRecord)>,
+    ) -> Result<()> {
+        let mut records = records.peekable();
+        if records.peek().is_none() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for (scope, record) in records {
+            Self::write_weekly_cycle(&tx, scope, record)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_weekly_cycle(
+        conn: &Connection,
+        scope_key: &str,
+        rec: &WeeklyCycleRecord,
+    ) -> Result<()> {
         let mode = if rec.window_mode.is_empty() {
             "fixed"
         } else {
@@ -116,7 +140,7 @@ impl Ledger {
         };
         // Replace the whole sample together. The conflict check also protects a higher
         // peak that another connection may have written since projection read the archive.
-        self.conn.execute(
+        conn.execute(
             "
             INSERT INTO weekly_cycle_archive (
                 provider, scope_key, bucket_id, plan_tier, cycle_start_ms, cycle_end_ms,
@@ -180,15 +204,23 @@ impl Ledger {
     }
 
     pub fn get_checkpoint(&self, key: &str) -> Result<Option<ScanCheckpoint>> {
-        self.conn
-            .query_row(
-                "
-                SELECT key, provider, file_identity, mtime_ms, byte_offset, line_number,
-                       parser_state_json, updated_at_ms
-                FROM scan_checkpoints
-                WHERE key = ?1
-                ",
-                params![key],
+        self.file_checkpoint(key, 0, 0, true)
+    }
+
+    pub(crate) fn file_checkpoint(
+        &self,
+        key: &str,
+        len: u64,
+        mtime_ms: i64,
+        require_state: bool,
+    ) -> Result<Option<ScanCheckpoint>> {
+        self.conn.prepare_cached(
+                "SELECT key, provider, file_identity, mtime_ms, byte_offset, line_number,
+                       CASE WHEN ?2 OR byte_offset != ?3 OR mtime_ms != ?4 THEN parser_state_json END,
+                       updated_at_ms
+                FROM scan_checkpoints WHERE key = ?1",
+            )?.query_row(
+                params![key, require_state, len as i64, mtime_ms],
                 |row| {
                     let prov_str: String = row.get(1)?;
                     let provider =
@@ -274,9 +306,55 @@ impl Ledger {
         }
         sql.push_str(" ORDER BY timestamp_ms ASC, id ASC");
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(owned_params), read_usage_event)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Projection never exposes row ids, paths, line numbers or raw response timestamps.
+    /// Keep the row layout shared with the detail reader, and stream older history
+    /// from the same SQLite snapshot as the retained detail windows.
+    pub(crate) fn projection_events(
+        &self,
+        provider: ProviderId,
+        scope: Option<&str>,
+        detail_from: i64,
+        mut summarize: impl FnMut(&[UsageEvent]),
+    ) -> Result<Vec<UsageEvent>> {
+        let mut sql = String::from(
+            "SELECT '', provider, source, session_id, session_title, timestamp_ms,
+                    model, service_tier, uncached_input_tokens, cache_read_tokens,
+                    cache_write_tokens, output_tokens, reasoning_tokens, duration_ms,
+                    output_duration_ms, NULL, NULL, limit_ids_json, '', 0
+             FROM usage_events WHERE provider = ?1",
+        );
+        if scope.is_some() {
+            sql.push_str(" AND scope_key = ?2");
+        }
+        sql.push_str(" ORDER BY timestamp_ms, id");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = match scope {
+            Some(key) => stmt.query(params![provider.as_str(), key])?,
+            None => stmt.query([provider.as_str()])?,
+        };
+        let mut older = Vec::new();
+        let mut recent = Vec::new();
+        while let Some(row) = rows.next()? {
+            let event = read_usage_event(row)?;
+            if event.timestamp_ms >= detail_from {
+                recent.push(event);
+            } else {
+                older.push(event);
+                if older.len() == 512 {
+                    summarize(&older);
+                    older.clear();
+                }
+            }
+        }
+        if !older.is_empty() {
+            summarize(&older);
+        }
+        Ok(recent)
     }
 
     /// Read only timing candidates from the affected sessions. The session/time
@@ -387,7 +465,7 @@ impl Ledger {
         }
         sql.push_str(" ORDER BY observed_at_ms ASC, id ASC");
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(
             rusqlite::params_from_iter(owned_params.iter()),
             quota_snapshot_from_row,
@@ -463,7 +541,7 @@ impl Ledger {
         sql.push_str(" ORDER BY cycle_start_ms DESC LIMIT ?");
         owned_params.push(rusqlite::types::Value::Integer(limit.max(1) as i64));
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(owned_params.iter()), |row| {
             let prov_str: String = row.get(0)?;
             let plan_raw: String = row.get(12)?;
@@ -574,18 +652,18 @@ fn quota_snapshot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuotaSna
 }
 
 fn read_usage_event(row: &Row<'_>) -> rusqlite::Result<UsageEvent> {
-    let provider: String = row.get(1)?;
-    let service_tier: String = row.get(7)?;
-    let limit_ids_json: String = row.get(17)?;
+    let provider = row.get_ref(1)?.as_str()?;
+    let service_tier = row.get_ref(7)?.as_str()?;
+    let limit_ids_json = row.get_ref(17)?.as_str()?;
     Ok(UsageEvent {
         id: row.get(0)?,
-        provider: ProviderId::from_db(&provider).unwrap_or(ProviderId::Antigravity),
+        provider: ProviderId::from_db(provider).unwrap_or(ProviderId::Antigravity),
         source: row.get(2)?,
         session_id: row.get(3)?,
         session_title: row.get(4)?,
         timestamp_ms: row.get(5)?,
         model: row.get(6)?,
-        service_tier: ServiceTier::parse_loose(&service_tier),
+        service_tier: ServiceTier::parse_loose(service_tier),
         uncached_input_tokens: row.get::<_, i64>(8)?.max(0) as u64,
         cache_read_tokens: row.get::<_, i64>(9)?.max(0) as u64,
         cache_write_tokens: row.get::<_, i64>(10)?.max(0) as u64,
@@ -595,7 +673,11 @@ fn read_usage_event(row: &Row<'_>) -> rusqlite::Result<UsageEvent> {
         output_duration_ms: row.get(14)?,
         response_end_ms: row.get(15)?,
         response_received_at_ms: row.get(16)?,
-        limit_ids: serde_json::from_str(&limit_ids_json).unwrap_or_default(),
+        limit_ids: match limit_ids_json {
+            "[]" => Vec::new(),
+            r#"["codex"]"# => vec!["codex".to_owned()],
+            _ => serde_json::from_str(limit_ids_json).unwrap_or_default(),
+        },
         source_path: row.get(18)?,
         source_line: row.get::<_, i64>(19)?.max(0) as u64,
     })
@@ -643,6 +725,22 @@ fn upsert_usage_events_in_tx(
             limit_ids_json = CASE WHEN excluded.limit_ids_json != '[]' THEN excluded.limit_ids_json ELSE usage_events.limit_ids_json END,
             source_path = excluded.source_path,
             source_line = excluded.source_line
+        WHERE usage_events.scope_key IS NOT excluded.scope_key
+           OR (excluded.session_title IS NOT NULL AND usage_events.session_title IS NOT excluded.session_title)
+           OR (excluded.model != 'unknown' AND usage_events.model IS NOT excluded.model)
+           OR (excluded.service_tier != 'unknown' AND usage_events.service_tier IS NOT excluded.service_tier)
+           OR (excluded.limit_ids_json != '[]' AND usage_events.limit_ids_json IS NOT excluded.limit_ids_json)
+           OR (excluded.duration_ms IS NOT NULL AND usage_events.duration_ms IS NOT excluded.duration_ms)
+           OR (excluded.output_duration_ms IS NOT NULL AND usage_events.output_duration_ms IS NOT excluded.output_duration_ms)
+           OR (excluded.response_end_ms IS NOT NULL AND usage_events.response_end_ms IS NOT excluded.response_end_ms)
+           OR (excluded.response_received_at_ms IS NOT NULL AND usage_events.response_received_at_ms IS NOT excluded.response_received_at_ms)
+           OR (usage_events.timestamp_ms, usage_events.uncached_input_tokens, usage_events.cache_read_tokens,
+               usage_events.cache_write_tokens, usage_events.output_tokens, usage_events.reasoning_tokens,
+               usage_events.source_path, usage_events.source_line)
+              IS NOT
+              (excluded.timestamp_ms, excluded.uncached_input_tokens, excluded.cache_read_tokens,
+               excluded.cache_write_tokens, excluded.output_tokens, excluded.reasoning_tokens,
+               excluded.source_path, excluded.source_line)
         ",
     )?;
 
@@ -698,6 +796,8 @@ fn upsert_quota_snapshots_in_tx(
         ON CONFLICT(id) DO UPDATE SET
             scope_key = excluded.scope_key,
             source_path = COALESCE(excluded.source_path, quota_snapshots.source_path)
+        WHERE quota_snapshots.scope_key IS NOT excluded.scope_key
+           OR (excluded.source_path IS NOT NULL AND quota_snapshots.source_path IS NOT excluded.source_path)
         ",
     )?;
     for snap in snapshots {
@@ -726,6 +826,23 @@ fn upsert_quota_snapshots_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_or_less_complete_upsert_does_not_invalidate_statistics() {
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let mut event = sample_usage_event();
+        event.response_received_at_ms = Some(11);
+        let save = |db: &mut Ledger, e: &UsageEvent| {
+            db.upsert_usage_events(std::slice::from_ref(e)).unwrap()
+        };
+        assert_eq!(save(&mut ledger, &event), 1);
+        assert_eq!(save(&mut ledger, &event), 0);
+        event.response_received_at_ms = None;
+        event.model = "unknown".into();
+        assert_eq!(save(&mut ledger, &event), 0);
+        event.response_received_at_ms = Some(12);
+        assert_eq!(save(&mut ledger, &event), 1);
+    }
 
     fn sample_usage_event() -> UsageEvent {
         UsageEvent {

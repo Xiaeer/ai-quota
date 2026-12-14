@@ -178,6 +178,21 @@ impl Ledger {
         )
     }
 
+    pub(crate) fn has_expired(
+        &self,
+        scope: ScanScope<'_>,
+        now_ms: i64,
+        usage_days: u32,
+        snapshot_days: u32,
+    ) -> Result<bool> {
+        let usage = usage_cutoff_ms(now_ms, usage_days);
+        let snapshots = now_ms.saturating_sub(i64::from(snapshot_days.max(8)) * 86_400_000);
+        Ok(self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM usage_events WHERE provider=?1 AND scope_key=?2 AND timestamp_ms < ?3)
+                 OR EXISTS(SELECT 1 FROM quota_snapshots WHERE provider=?1 AND scope_key=?2 AND observed_at_ms < ?4)"
+        )?.query_row(params![scope.provider.as_str(),scope.key,usage,snapshots], |row| row.get(0))?)
+    }
+
     pub(crate) fn prune_scopes<'a>(
         &mut self,
         scopes: impl IntoIterator<Item = ScanScope<'a>>,
@@ -185,6 +200,10 @@ impl Ledger {
         usage_retention_days: u32,
         snapshot_retention_days: u32,
     ) -> Result<()> {
+        let mut scopes = scopes.into_iter().peekable();
+        if scopes.peek().is_none() {
+            return Ok(());
+        }
         let usage_cutoff = usage_cutoff_ms(now_ms, usage_retention_days);
         let snap_cutoff =
             now_ms.saturating_sub(i64::from(snapshot_retention_days.max(8)) * 86_400_000);

@@ -177,6 +177,15 @@ impl JsonlLineBuffer {
     where
         F: FnMut(Option<String>, u64),
     {
+        self.push_borrowed(chunk, absolute_start_offset, |line, end| {
+            consume(line.map(str::to_owned), end)
+        });
+    }
+
+    fn push_borrowed<F>(&mut self, chunk: &[u8], absolute_start_offset: u64, mut consume: F)
+    where
+        F: FnMut(Option<&str>, u64),
+    {
         let mut start = 0usize;
         while let Some(rel_nl) = chunk[start..].iter().position(|&b| b == b'\n') {
             let nl = start + rel_nl;
@@ -192,14 +201,14 @@ impl JsonlLineBuffer {
 
     fn finish_line<F>(&mut self, seg: &[u8], end_offset: u64, consume: &mut F)
     where
-        F: FnMut(Option<String>, u64),
+        F: FnMut(Option<&str>, u64),
     {
         if let Some(reason) = self.discard.take() {
             self.buf.clear();
             self.retained_past_soft = false;
             match reason {
                 DiscardReason::Oversized => consume(None, end_offset),
-                DiscardReason::Irrelevant => consume(Some(String::new()), end_offset),
+                DiscardReason::Irrelevant => consume(Some(""), end_offset),
             }
             return;
         }
@@ -213,26 +222,19 @@ impl JsonlLineBuffer {
         if !self.retained_past_soft && total > self.soft_limit && !self.check_retain(seg) {
             self.buf.clear();
             self.retained_past_soft = false;
-            consume(Some(String::new()), end_offset);
+            consume(Some(""), end_offset);
             return;
         }
         let line_bytes = if self.buf.is_empty() {
-            seg.to_vec()
+            seg
         } else {
-            let mut combined = std::mem::take(&mut self.buf);
-            combined.extend_from_slice(seg);
-            combined
+            self.buf.extend_from_slice(seg);
+            &self.buf
         };
         self.retained_past_soft = false;
-        let trimmed = if line_bytes.last() == Some(&b'\r') {
-            &line_bytes[..line_bytes.len() - 1]
-        } else {
-            &line_bytes
-        };
-        consume(
-            Some(String::from_utf8_lossy(trimmed).into_owned()),
-            end_offset,
-        );
+        let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+        consume(Some(&String::from_utf8_lossy(trimmed)), end_offset);
+        self.buf.clear();
     }
 
     fn append_incomplete(&mut self, seg: &[u8]) {
@@ -561,9 +563,13 @@ pub struct CodexParserState {
     /// Preserves occurrence ordinals for identical same-ms token fingerprints (prevents ID collision).
     #[serde(default)]
     pub seen_identity_counts: HashMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_identity_ms: Option<i64>,
     /// Content anchor hash over `[0..byte_offset]` to detect in-place rewrites that grow the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_len: Option<u64>,
 }
 
 impl Default for CodexParserState {
@@ -576,6 +582,8 @@ impl Default for CodexParserState {
             request_timing: RequestTimingState::default(),
             seen_identity_counts: HashMap::new(),
             anchor_hash: None,
+            last_identity_ms: None,
+            partial_len: None,
         }
     }
 }
@@ -612,7 +620,78 @@ impl RawCodexUsage {
     }
 }
 
+// Large response items can contain megabytes of code, tool output or
+// reasoning. Deserialize just the timing fields for well-known shapes.
+// Unknown schema variants still go through the compatibility parser.
+#[derive(Deserialize, Serialize)]
+struct ResponseTimingRow {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, alias = "created_at", alias = "createdAt")]
+    timestamp: Value,
+    payload: ResponseTimingPayload,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ResponseTimingPayload {
+    #[serde(rename = "type")]
+    kind: String,
+    role: Option<String>,
+    id: Option<String>,
+    #[serde(alias = "callId")]
+    call_id: Option<String>,
+    internal_chat_message_metadata_passthrough: Option<Value>,
+}
+
+fn parse_rollout_row(line: &str) -> serde_json::Result<Value> {
+    if line.len() > 4096 && line.contains("\"response_item\"") {
+        if let Ok(row) = serde_json::from_str::<ResponseTimingRow>(line) {
+            if row.kind == "response_item"
+                && matches!(
+                    row.payload.kind.as_str(),
+                    "message"
+                        | "reasoning"
+                        | "function_call"
+                        | "custom_tool_call"
+                        | "function_call_output"
+                        | "custom_tool_call_output"
+                )
+            {
+                return serde_json::to_value(row);
+            }
+        }
+    }
+    serde_json::from_str(line)
+}
+
 impl CodexParserState {
+    // Only equal timestamps can share a fingerprint. Older timestamps in a
+    // later batch require a complete group replay, including archived copies.
+    fn compact_ordinals(&mut self, events: &[UsageEvent]) -> bool {
+        let Some(latest) = events.iter().map(|ev| ev.timestamp_ms).max() else {
+            return true;
+        };
+        if let Some(previous) = self.last_identity_ms {
+            if events.iter().any(|ev| ev.timestamp_ms < previous) {
+                return false;
+            }
+        }
+        if self.last_identity_ms != Some(latest) {
+            let mut tail = HashMap::new();
+            for event in events.iter().filter(|ev| ev.timestamp_ms == latest) {
+                // IDs use cdx:<scope>:<fingerprint>[#ordinal].
+                let id = event.id.rsplit(':').next().unwrap_or_default();
+                let base = id.split_once('#').map_or(id, |(hash, _)| hash);
+                if let Some(count) = self.seen_identity_counts.remove(base) {
+                    tail.insert(base.to_owned(), count);
+                }
+            }
+            self.seen_identity_counts = tail;
+        }
+        self.last_identity_ms = Some(latest);
+        true
+    }
+
     pub fn parse_line(
         &mut self,
         line: &str,
@@ -633,7 +712,7 @@ impl CodexParserState {
             return ParsedRolloutLine::default();
         }
 
-        let parsed: Value = match serde_json::from_str::<Value>(line) {
+        let parsed: Value = match parse_rollout_row(line) {
             Ok(v) if v.is_object() => v,
             _ => {
                 if self.stream_phase == RolloutStreamPhase::AwaitingSessionMeta
@@ -1764,11 +1843,12 @@ fn match_http_response_timings(
         return Ok(Vec::new());
     }
 
+    // Some external logs have no thread index. Query once for the affected
+    // threads and discard out-of-range responses before parsing their bodies.
     let mut stmt = match conn.prepare(
-        "SELECT id, ts, ts_nanos, feedback_log_body FROM logs
-         WHERE thread_id = ?1 AND ts >= ?2 AND ts <= ?3
-           AND target = 'codex_http_client::client' AND feedback_log_body IS NOT NULL
-         ORDER BY ts ASC, ts_nanos ASC, id ASC",
+        "SELECT thread_id, id, ts, ts_nanos, feedback_log_body FROM logs
+         WHERE thread_id IN (SELECT value FROM json_each(?1)) AND ts >= ?2 AND ts <= ?3
+           AND target = 'codex_http_client::client' AND feedback_log_body IS NOT NULL",
     ) {
         Ok(stmt) => stmt,
         Err(error) => {
@@ -1785,40 +1865,48 @@ fn match_http_response_timings(
         }
     };
 
-    let mut responses_by_thread: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
-    for (tid, (start_ms, end_ms)) in thread_ranges {
-        let rows = stmt.query_map(
-            params![tid, start_ms / 1_000, (end_ms + 999) / 1_000],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )?;
-        let mut parsed = Vec::new();
-        for row in rows {
-            let (id, ts, nanos, body) = row?;
-            let prefix = body.split("headers=").next().unwrap_or("");
-            if extract_kv_field(prefix, "api.path").as_deref() != Some("/responses")
-                || extract_kv_field(prefix, "http.method").as_deref() != Some("POST")
-                || extract_kv_field(prefix, "status").as_deref() != Some("200")
-                || extract_kv_field(prefix, "transport").as_deref() != Some("responses_http")
-                || extract_kv_field(prefix, "wire_api").as_deref() != Some("responses")
-            {
-                continue;
-            }
-            if let Some(model) = extract_kv_field(prefix, "model") {
-                if (0..1_000_000_000).contains(&nanos) {
-                    let received_ms = ts * 1_000 + nanos / 1_000_000;
-                    parsed.push((id, received_ms, model));
-                }
-            }
+    let threads = serde_json::to_string(&thread_ranges.keys().collect::<Vec<_>>())?;
+    let start = thread_ranges.values().map(|r| r.0).min().unwrap();
+    let end = thread_ranges.values().map(|r| r.1).max().unwrap();
+    let mut responses_by_thread: HashMap<&str, Vec<(i64, i64, String)>> = HashMap::new();
+    let mut rows = stmt.query(params![
+        threads,
+        start.div_euclid(1000),
+        end.div_euclid(1000)
+    ])?;
+    while let Some(row) = rows.next()? {
+        let tid = row.get_ref(0)?.as_str()?;
+        let Some((thread, &(from, until))) = thread_ranges.get_key_value(tid) else {
+            continue;
+        };
+        let ts: i64 = row.get(2)?;
+        let nanos: i64 = row.get(3)?;
+        if !(0..1_000_000_000).contains(&nanos) {
+            continue;
         }
-        parsed.sort_by_key(|r| (r.1, r.0));
-        responses_by_thread.insert(tid, parsed);
+        let received_ms = ts * 1000 + nanos / 1_000_000;
+        if !(from..until).contains(&received_ms) {
+            continue;
+        }
+        let body = row.get_ref(4)?.as_str()?;
+        let prefix = body.split("headers=").next().unwrap_or("");
+        if extract_kv_field(prefix, "api.path").as_deref() != Some("/responses")
+            || extract_kv_field(prefix, "http.method").as_deref() != Some("POST")
+            || extract_kv_field(prefix, "status").as_deref() != Some("200")
+            || extract_kv_field(prefix, "transport").as_deref() != Some("responses_http")
+            || extract_kv_field(prefix, "wire_api").as_deref() != Some("responses")
+        {
+            continue;
+        }
+        if let Some(model) = extract_kv_field(prefix, "model") {
+            responses_by_thread
+                .entry(thread)
+                .or_default()
+                .push((row.get(1)?, received_ms, model));
+        }
+    }
+    for responses in responses_by_thread.values_mut() {
+        responses.sort_unstable_by_key(|r| (r.1, r.0));
     }
 
     occupied.extend(events.iter().filter_map(|event| {
@@ -1842,18 +1930,17 @@ fn match_http_response_timings(
         let Some(tid) = thread_id_from_path(&ev.source_path) else {
             continue;
         };
-        let Some(candidates) = responses_by_thread.get(&tid) else {
+        let Some(candidates) = responses_by_thread.get(tid.as_str()) else {
             continue;
         };
         let start_ms = end_ms - dur.round() as i64;
-        let matching: Vec<(i64, i64)> = candidates
+        let first = candidates.partition_point(|(_, ms, _)| *ms < start_ms);
+        let mut matching = candidates[first..]
             .iter()
-            .filter(|(_, rms, m)| *rms >= start_ms && *rms < end_ms && m == &ev.model)
-            .map(|(id, rms, _)| (*id, *rms))
-            .take(2)
-            .collect();
-        if matching.len() == 1 {
-            let (rid, rms) = matching[0];
+            .take_while(|(_, ms, _)| *ms < end_ms)
+            .filter(|(_, _, model)| model == &ev.model)
+            .map(|(id, ms, _)| (*id, *ms));
+        if let (Some((rid, rms)), None) = (matching.next(), matching.next()) {
             assigned[idx] = Some((rid, rms));
             let inc = if occupied.contains(&(tid, rms)) { 2 } else { 1 };
             *match_counts.entry(rid).or_insert(0) += inc;
@@ -2026,6 +2113,9 @@ pub struct CodexProvider {
     codex_home: PathBuf,
     scope: String,
     file_recheck: FileRecheck,
+    // Only single-file groups can be scanned without rediscovering siblings.
+    single_rollouts: HashSet<PathBuf>,
+    discovery_ready: bool,
     #[cfg(test)]
     pre_scan_hook: Option<PreScanHook>,
     #[cfg(test)]
@@ -2046,6 +2136,8 @@ impl CodexProvider {
             codex_home,
             scope,
             file_recheck: FileRecheck::default(),
+            single_rollouts: HashSet::new(),
+            discovery_ready: false,
             deferred_logs_ms: None,
             log_retry: None,
             #[cfg(test)]
@@ -2084,7 +2176,7 @@ impl QuotaProvider for CodexProvider {
         ledger: &mut Ledger,
         now_ms: i64,
     ) -> Result<ProviderScanOutput> {
-        collect_with_retry(|| self.collect_once(ledger, now_ms, false, false))
+        collect_with_retry(|| self.collect_once(ledger, now_ms, false, false, None))
     }
 
     fn collect_automatic(
@@ -2092,7 +2184,38 @@ impl QuotaProvider for CodexProvider {
         ledger: &mut Ledger,
         now_ms: i64,
     ) -> Result<ProviderScanOutput> {
-        collect_with_retry(|| self.collect_once(ledger, now_ms, false, true))
+        collect_with_retry(|| self.collect_once(ledger, now_ms, false, true, None))
+    }
+
+    fn collect_changed(
+        &mut self,
+        ledger: &mut Ledger,
+        now_ms: i64,
+        paths: &[PathBuf],
+    ) -> Result<ProviderScanOutput> {
+        let roots = ["sessions", "archived_sessions"]
+            .map(|sub| PathBuf::from(normalize_prefix_path(&self.codex_home.join(sub))));
+        let mut files = Vec::new();
+        for path in paths {
+            if roots
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+            {
+                if !self.single_rollouts.contains(path) || !path.is_file() {
+                    return self.collect_automatic(ledger, now_ms);
+                }
+                files.push(path.clone());
+            }
+        }
+        collect_with_retry(|| {
+            self.collect_once(
+                ledger,
+                now_ms,
+                false,
+                true,
+                self.discovery_ready.then_some(files.as_slice()),
+            )
+        })
     }
 
     fn verify_and_collect(
@@ -2100,7 +2223,7 @@ impl QuotaProvider for CodexProvider {
         ledger: &mut Ledger,
         now_ms: i64,
     ) -> Result<ProviderScanOutput> {
-        collect_with_retry(|| self.collect_once(ledger, now_ms, true, false))
+        collect_with_retry(|| self.collect_once(ledger, now_ms, true, false, None))
     }
 }
 
@@ -2111,6 +2234,7 @@ impl CodexProvider {
         now_ms: i64,
         verify_unchanged: bool,
         automatic: bool,
+        changed_files: Option<&[PathBuf]>,
     ) -> Result<Option<ProviderScanOutput>> {
         let mut out = ProviderScanOutput::default();
         if !self.codex_home.exists() {
@@ -2133,7 +2257,14 @@ impl CodexProvider {
 
         let mut discovery_warnings = Vec::new();
         let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for path in discover_codex_rollouts(&self.codex_home, &mut discovery_warnings) {
+        let files = if let Some(changed) = changed_files {
+            changed.to_vec()
+        } else {
+            self.discovery_ready = false;
+            self.single_rollouts.clear();
+            discover_codex_rollouts(&self.codex_home, &mut discovery_warnings)
+        };
+        for path in files {
             let key = thread_id_from_path(&path.to_string_lossy()).unwrap_or_else(|| {
                 path.file_name()
                     .unwrap_or(path.as_os_str())
@@ -2146,13 +2277,17 @@ impl CodexProvider {
         out.diagnostics.warnings.extend(discovery_warnings);
         let mut groups: Vec<_> = groups.into_values().collect();
         groups.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
-        let recheck_path = self
-            .file_recheck
-            .select(now_ms, groups.iter().flatten().cloned());
+        let recheck_path = if changed_files.is_none() {
+            self.file_recheck
+                .select(now_ms, groups.iter().flatten().cloned())
+        } else {
+            None
+        };
 
         let mut batch = ScanBatch::default();
         for paths in groups {
             let mut group_complete = discovery_complete;
+            let single = paths.len() == 1;
             let mut plans = Vec::with_capacity(paths.len());
             for path in paths {
                 let recheck = verify_unchanged || recheck_path.as_ref() == Some(&path);
@@ -2164,7 +2299,9 @@ impl CodexProvider {
                             scope,
                             path,
                             &meta,
-                            |state: &CodexParserState| state.anchor_hash.as_deref(),
+                            |state: &CodexParserState| {
+                                (state.anchor_hash.as_deref(), state.partial_len)
+                            },
                             recheck,
                         )?);
                     }
@@ -2178,8 +2315,19 @@ impl CodexProvider {
                     }
                 }
             }
+            if changed_files.is_none() && single && plans.len() == 1 {
+                self.single_rollouts
+                    .insert(PathBuf::from(&plans[0].source_path));
+            }
             let has_history = plans.iter().any(|plan| plan.has_history);
-            let mut scan_full_group = plans.iter().any(LogFilePlan::requires_rebuild);
+            let mut scan_full_group = plans.iter().any(|plan| {
+                plan.requires_rebuild()
+                    || plan.start.as_ref().is_some_and(|start| {
+                        // Older checkpoints had all fingerprints, but no timestamp boundary.
+                        start.state.last_identity_ms.is_none()
+                            && !start.state.seen_identity_counts.is_empty()
+                    })
+            });
 
             for attempt in 0..2 {
                 let mut staged = ScanBatch::default();
@@ -2217,6 +2365,10 @@ impl CodexProvider {
                     if let Some(hook) = self.post_scan_hook.as_mut() {
                         hook(&plan.path);
                     }
+                    if !start.state.compact_ordinals(&res.events) {
+                        retry = true;
+                        break;
+                    }
                     let Some(verified) = verify_file_anchor_after_scan(
                         &plan.path,
                         start.offset,
@@ -2242,6 +2394,7 @@ impl CodexProvider {
                     if scan_full_group && plan.has_history {
                         staged.replaced_paths.push(plan.source_path.clone());
                     }
+                    start.state.partial_len = res.partial_len;
                     start.state.anchor_hash = Some(verified.anchor_hash);
                     staged.events.extend(res.events);
                     staged.snapshots.extend(res.snapshots);
@@ -2368,6 +2521,7 @@ impl CodexProvider {
         let Some((ev_changed, snap_changed)) = batch.commit(ledger, scope, generation)? else {
             return Ok(None);
         };
+        self.discovery_ready = discovery_complete && out.diagnostics.warnings.is_empty();
         self.deferred_logs_ms = deferred_logs_ms;
         out.changed = ev_changed > 0 || snap_changed > 0;
         out.events = batch.events;
@@ -2380,6 +2534,7 @@ impl CodexProvider {
 struct RolloutScanOut {
     end_offset: u64,
     segment_hash: String,
+    partial_len: Option<u64>,
     events: Vec<UsageEvent>,
     snapshots: Vec<QuotaSnapshot>,
     malformed_lines: usize,
@@ -2426,7 +2581,7 @@ fn scan_codex_rollout_incremental(
         } else {
             running_hasher.update(slice);
         }
-        line_buf.push(slice, abs_offset, |line_opt, next_off| {
+        line_buf.push_borrowed(slice, abs_offset, |line_opt, next_off| {
             end_offset = next_off;
             *line_number += 1;
             match line_opt {
@@ -2438,7 +2593,7 @@ fn scan_codex_rollout_incremental(
                         return;
                     }
                     let parsed =
-                        parser.parse_line_scoped(scope_key, &line, &source_path, *line_number);
+                        parser.parse_line_scoped(scope_key, line, &source_path, *line_number);
                     if parsed.malformed {
                         malformed_lines += 1;
                     }
@@ -2455,6 +2610,7 @@ fn scan_codex_rollout_incremental(
 
     Ok(RolloutScanOut {
         end_offset,
+        partial_len: (abs_offset > end_offset).then_some(abs_offset),
         segment_hash: digest_to_hex(&committed_hasher.finalize()),
         events,
         snapshots,
@@ -2571,6 +2727,35 @@ mod tests {
     use super::*;
     use std::time::{Duration as StdDuration, SystemTime};
     use tempfile::tempdir;
+
+    #[test]
+    fn batched_timings_keep_sessions_and_ambiguous_responses_separate() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)").unwrap();
+        let mut events = Vec::new();
+        for (thread, times) in [
+            ("11111111-2222-3333-4444-555555555555", &[2, 4][..]),
+            ("22222222-2222-3333-4444-555555555555", &[3][..]),
+        ] {
+            let path = format!("rollout-day-{thread}.jsonl");
+            let mut parser = CodexParserState::default();
+            parser.parse_line(r#"{"timestamp":1,"type":"turn_context","payload":{"turn_id":"t1","model":"gpt-6.2-sol"}}"#, &path, 1);
+            let message = serde_json::json!({"timestamp":5,"type":"response_item",
+                "payload":{"type":"message","role":"assistant","id":"m1","content":"x".repeat(8192)}});
+            parser.parse_line(&message.to_string(), &path, 2);
+            events.extend(parser.parse_line(r#"{"timestamp":6,"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":1}}}}"#, &path, 3).events);
+            for ts in times {
+                conn.execute("INSERT INTO logs VALUES (NULL, ?1, 0, ?2, 'codex_http_client::client', ?3)",
+                    params![ts, thread, r#"api.path="/responses" http.method="POST" status=200 transport="responses_http" wire_api="responses" model="gpt-6.2-sol" headers={}"#]).unwrap();
+            }
+        }
+        assert_eq!(events.len(), 2);
+        let refs: Vec<_> = events.iter().collect();
+        assert_eq!(
+            match_http_response_timings(&conn, &refs, HashSet::new()).unwrap(),
+            vec![(1, 3000)]
+        );
+    }
 
     #[test]
     fn log_change_mid_scan_discards_results_and_releases_view() {

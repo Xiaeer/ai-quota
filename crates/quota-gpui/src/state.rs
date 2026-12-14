@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::format::{effective_freshness, forecast_label};
 use crate::platform::{ScreenRect, POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT};
-use crate::web_server::WebServerStatus;
+use quota_core::model::WebServerStatus;
 
 #[derive(Debug, Clone)]
 pub enum HostCommand {

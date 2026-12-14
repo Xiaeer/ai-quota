@@ -52,6 +52,125 @@ fn engine(tmp: &std::path::Path, home: &std::path::Path, retention: u32) -> Quot
 }
 
 #[test]
+fn partial_rollout_sleeps_until_completed_and_replays_late_duplicate_ordinals() {
+    let temp = tempdir().unwrap();
+    let path = rollout(temp.path());
+    let mut provider = CodexProvider::with_home(temp.path().into());
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    let when = "2026-12-01T09:00:00Z";
+    let now = ts(when);
+    let first = codex_event(when, 100);
+    let next = codex_event_with_total(when, 100, 200);
+    let mut content = first.clone() + next.trim_end();
+    fs::write(&path, &content).unwrap();
+    provider.collect_incremental(&mut ledger, now).unwrap();
+    let key = format!(
+        "cdx:{}:{}",
+        provider.scope_key(),
+        quota_core::providers::normalize_prefix_path(&path)
+    );
+    let checkpoint = || ledger.get_checkpoint(&key).unwrap().unwrap();
+    assert_eq!(checkpoint().byte_offset, first.len() as u64);
+    provider.collect_incremental(&mut ledger, now + 10).unwrap();
+    assert_eq!(
+        ledger.get_checkpoint(&key).unwrap().unwrap().updated_at_ms,
+        now
+    );
+    for (i, line) in [
+        "\n".to_owned(),
+        codex_event_with_total("2026-12-01T09:00:01Z", 100, 300),
+        codex_event_with_total(when, 100, 400),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        content.push_str(&line);
+        fs::write(&path, &content).unwrap();
+        provider
+            .collect_incremental(&mut ledger, now + 100 + i as i64)
+            .unwrap();
+    }
+    let events = ledger.load_usage_events(None, None).unwrap();
+    assert_eq!(events.len(), 4);
+    assert!(events.iter().any(|event| event.id.ends_with("#3")));
+    let cp = ledger.get_checkpoint(&key).unwrap().unwrap();
+    let state: serde_json::Value = serde_json::from_str(&cp.parser_state_json.unwrap()).unwrap();
+    assert_eq!(state["seen_identity_counts"].as_object().unwrap().len(), 1);
+}
+
+#[test]
+fn changed_rollouts_skip_history_and_discover_unknown_files() {
+    let tmp = tempdir().unwrap();
+    let first = rollout(tmp.path());
+    let second =
+        first.with_file_name("rollout-2026-11-30-22222222-2222-3333-4444-555555555555.jsonl");
+    let when = "2026-12-01T09:00:00Z";
+    let now = ts(when);
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    let mut provider = CodexProvider::with_home(tmp.path().to_owned());
+    let event = codex_event(when, 100);
+    fs::write(&first, &event).unwrap();
+    fs::write(&second, &event).unwrap();
+    let full = provider.collect_automatic(&mut ledger, now).unwrap();
+    assert_eq!(full.diagnostics.files_scanned, 2);
+    fs::write(
+        &first,
+        event.clone() + &codex_event_with_total(when, 100, 200),
+    )
+    .unwrap();
+
+    let normalized = |path: &std::path::Path| {
+        std::path::PathBuf::from(quota_core::providers::normalize_prefix_path(path))
+    };
+    let changed = provider
+        .collect_changed(&mut ledger, now + 1, &[normalized(&first)])
+        .unwrap();
+    assert_eq!(changed.diagnostics.files_scanned, 1);
+    assert_eq!(changed.events.len(), 1);
+    let third =
+        first.with_file_name("rollout-2026-11-30-33333333-2222-3333-4444-555555555555.jsonl");
+    fs::write(&third, event).unwrap();
+    let fresh = provider
+        .collect_changed(&mut ledger, now + 2, &[normalized(&third)])
+        .unwrap();
+    assert_eq!(fresh.diagnostics.files_scanned, 3);
+    assert_eq!(ledger.load_usage_events(None, None).unwrap().len(), 4);
+}
+
+#[test]
+fn projection_keeps_all_time_sessions_across_historical_batches() {
+    let tmp = tempdir().unwrap();
+    let path = rollout(tmp.path());
+    let mut records = String::new();
+    let old = ts("2026-10-30T08:00:00Z");
+    for index in 0..513 {
+        let time = chrono::DateTime::from_timestamp_millis(old + index).unwrap();
+        records.push_str(&codex_event_with_total(
+            &time.to_rfc3339(),
+            100,
+            100 * (index as u64 + 1),
+        ));
+    }
+    records.push_str(&codex_event_with_total("2026-12-01T08:59:59Z", 100, 51400));
+    fs::write(path, records).unwrap();
+    let mut engine = engine(tmp.path(), tmp.path(), 90);
+    let (_, dashboard, _, _) = engine
+        .refresh_once_at(false, ts("2026-12-01T09:00:00Z"))
+        .unwrap();
+    let provider = dashboard
+        .providers
+        .iter()
+        .find(|p| p.provider == ProviderId::Codex)
+        .unwrap();
+    assert_eq!(provider.windows.all_time.requests, 514);
+    assert_eq!(provider.windows.rolling_7d.requests, 1);
+    assert_eq!(provider.sessions[0].requests, 514);
+    assert_eq!(provider.sessions[0].first_at_ms, old);
+    assert_eq!(provider.sources[0].sessions, 1);
+    assert_eq!(provider.sources[0].requests, 514);
+}
+
+#[test]
 fn retention_preserves_removed_logs_in_other_scopes_in_either_start_order() {
     for first_short_retention in [true, false] {
         let temp = tempdir().unwrap();

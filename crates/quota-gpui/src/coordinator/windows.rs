@@ -24,6 +24,7 @@ pub(super) struct WindowCache<V: gpui::Render + 'static> {
     view: Option<Entity<V>>,
     hidden_since: Option<Instant>,
     lifetime: Option<Duration>,
+    pub on_release: Option<fn(&mut V, &mut gpui::Context<V>)>,
 }
 
 impl<V: gpui::Render + 'static> WindowCache<V> {
@@ -33,6 +34,7 @@ impl<V: gpui::Render + 'static> WindowCache<V> {
             view: None,
             hidden_since: None,
             lifetime: Self::lifetime(seconds),
+            on_release: None,
         }
     }
 
@@ -72,7 +74,10 @@ impl<V: gpui::Render + 'static> WindowCache<V> {
         self.hidden_since = None;
         if let Some(handle) = self.handle.take() {
             self.view = handle
-                .update(cx, |_, window, cx| {
+                .update(cx, |view, window, cx| {
+                    if let Some(release) = self.on_release {
+                        release(view, cx);
+                    }
                     window.remove_window();
                     cx.entity()
                 })

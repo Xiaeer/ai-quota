@@ -499,11 +499,8 @@ pub fn compute_quota_forecast(
     let mut insufficient_reason: Option<String> = Some("samples".to_string());
 
     for &lb in lookbacks {
-        let pts: Vec<(i64, f64)> = series
-            .iter()
-            .copied()
-            .filter(|(ts, _)| *ts >= latest.observed_at_ms - lb)
-            .collect();
+        let count = series.partition_point(|(ts, _)| *ts >= latest.observed_at_ms - lb);
+        let pts = &series[..count];
         let first = pts
             .last()
             .copied()
@@ -526,10 +523,11 @@ pub fn compute_quota_forecast(
         }
     }
 
-    let recovered = recover_last_estimate(latest, &same_bucket_series, is_rolling, now_ms);
+    let recover = || recover_last_estimate(latest, &same_bucket_series, is_rolling, now_ms);
 
     if now_ms - latest.observed_at_ms > SNAPSHOT_FRESHNESS_MS {
         let mut msg = "快照已超 5 分钟，暂不实时预测".to_string();
+        let recovered = recover();
         if let Some(ref last) = recovered {
             msg = format!(
                 "上次估计：预计 {} 耗尽（快照已旧）",
@@ -560,7 +558,7 @@ pub fn compute_quota_forecast(
             percentage_point_change: Some(pp_change),
             lookback_ms: chosen_lookback,
             insufficient_reason,
-            last_estimate: recovered,
+            last_estimate: recover(),
             summary_text: "样本积累中，待继续消耗后预测".to_string(),
         };
     }
@@ -575,7 +573,7 @@ pub fn compute_quota_forecast(
             percentage_point_change: Some(0.0),
             lookback_ms: chosen_lookback,
             insufficient_reason: None,
-            last_estimate: recovered,
+            last_estimate: recover(),
             summary_text: "近期无消耗，重置前不会耗尽".to_string(),
         };
     }
@@ -590,7 +588,7 @@ pub fn compute_quota_forecast(
             percentage_point_change: Some(pp_change),
             lookback_ms: chosen_lookback,
             insufficient_reason: Some("change".to_string()),
-            last_estimate: recovered,
+            last_estimate: recover(),
             summary_text: "近期波动过小，消耗平稳".to_string(),
         };
     }
@@ -610,7 +608,7 @@ pub fn compute_quota_forecast(
             percentage_point_change: Some(pp_change),
             lookback_ms: chosen_lookback,
             insufficient_reason: None,
-            last_estimate: recovered,
+            last_estimate: recover(),
             summary_text: "消耗速率过快，等待最新快照".to_string(),
         };
     }
@@ -667,12 +665,12 @@ fn recover_last_estimate(
     now_ms: i64,
 ) -> Option<ForecastEstimateSnapshot> {
     let latest_used = latest.used_percent?;
+    let plan = crate::ledger::normalize_plan_tier(latest.plan_tier.as_deref());
     let mut series: Vec<&QuotaSnapshot> = same_bucket_series
         .iter()
         .copied()
         .filter(|s| {
-            crate::ledger::normalize_plan_tier(s.plan_tier.as_deref())
-                == crate::ledger::normalize_plan_tier(latest.plan_tier.as_deref())
+            crate::ledger::normalize_plan_tier(s.plan_tier.as_deref()) == plan
                 && resets_belong_to_same_window(s, latest, is_rolling)
         })
         .collect();
@@ -708,15 +706,16 @@ fn recover_last_estimate(
         prev_used = Some(cur_used);
 
         let cutoff = cur.observed_at_ms - MAX_TREND_WINDOW_MS;
-        let window_pts: Vec<&QuotaSnapshot> = series[segment_start..=i]
-            .iter()
-            .copied()
-            .filter(|s| s.observed_at_ms >= cutoff && s.used_percent.is_some())
-            .collect();
-        if window_pts.len() < MIN_SAMPLES {
+        // The segment is sorted, contains no missing samples and never
+        // crosses a decrease in usage. Each point leaves the window once.
+        while segment_start < i && series[segment_start].observed_at_ms < cutoff {
+            segment_start += 1;
+        }
+        let sample_count = i + 1 - segment_start;
+        if sample_count < MIN_SAMPLES {
             continue;
         }
-        let first = window_pts[0];
+        let first = series[segment_start];
         let dur = cur.observed_at_ms - first.observed_at_ms;
         let change = cur_used - first.used_percent.unwrap_or(0.0);
         if dur >= MIN_OBSERVATION_MS && change >= min_change {
@@ -729,7 +728,7 @@ fn recover_last_estimate(
                         percentage_points_per_hour: rate,
                         estimated_exhausted_at_ms: ex,
                         observed_at_ms: cur.observed_at_ms,
-                        sample_count: window_pts.len(),
+                        sample_count,
                         observed_duration_ms: dur,
                     },
                     cur_used,

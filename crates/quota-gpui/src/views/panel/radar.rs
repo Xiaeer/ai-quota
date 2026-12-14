@@ -1,14 +1,12 @@
 use quota_core::watcher::PublishedSnapshots;
+use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gpui::{
     div, img, prelude::*, px, relative, AnyElement, Context, FontWeight, ObjectFit, SharedString,
 };
-use quota_core::model::{
-    AntiThrottleView, CurrencyMode, DashboardViewModel, ProviderId, ProviderView, ServiceTier,
-    WeeklyCyclePoint,
-};
+use quota_core::model::{CurrencyMode, ProviderId, ProviderView, ServiceTier, WeeklyCyclePoint};
 
 use crate::assets::embedded_image;
 use crate::format::{
@@ -16,12 +14,164 @@ use crate::format::{
     format_signed_pp, format_tokens, format_tps, format_u64_commas, throttle_label, tier_label,
 };
 use crate::theme::{mono_font_family, ThemePalette};
-use crate::views::charts::daily_heatmap::{render_daily_heatmap_chart, HeatmapGrid};
+use crate::views::charts::daily_heatmap::{
+    render_daily_heatmap_chart, render_heatmap_legend, HeatmapGrid,
+};
 use crate::views::charts::tps_timeline::render_tps_timeline_chart;
 use crate::views::charts::weekly_capacity::{cycle_unit_price_per_m, render_weekly_capacity_chart};
+use crate::views::charts::{daily_heatmap, tps_timeline, weekly_capacity};
 use crate::views::components::quota_card::provider_logo_path;
 use crate::views::components::select::{render_select, SelectOption};
 use crate::views::panel::{CapacityRightMetric, MainPanelView};
+
+// Each plot owns its hover state. Moving across one chart does not invalidate
+// the other canvases. Keep only a weak reference to the published frame.
+#[derive(Default)]
+pub(super) struct RadarPlots {
+    capacity: Option<gpui::Entity<RadarPlot>>,
+    tps: Option<gpui::Entity<RadarPlot>>,
+    heatmap: Option<gpui::Entity<RadarPlot>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PlotKind {
+    Capacity(CapacityRightMetric),
+    Tps(Option<usize>),
+    Heatmap,
+}
+
+struct RadarPlot {
+    snapshot: Weak<PublishedSnapshots>,
+    provider: usize,
+    currency: CurrencyMode,
+    palette: ThemePalette,
+    kind: PlotKind,
+    bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+    hovered: Option<usize>,
+    cell: Option<(usize, usize)>,
+    grid: Option<Rc<HeatmapGrid>>,
+}
+
+impl RadarPlot {
+    fn cached(
+        slot: &mut Option<gpui::Entity<Self>>,
+        snapshot: &Arc<PublishedSnapshots>,
+        provider: usize,
+        currency: CurrencyMode,
+        palette: &ThemePalette,
+        kind: PlotKind,
+        cx: &mut Context<MainPanelView>,
+    ) -> gpui::AnyView {
+        let snapshot = Arc::downgrade(snapshot);
+        if let Some(entity) = slot.as_ref() {
+            let plot = entity.read(cx);
+            if !plot.snapshot.ptr_eq(&snapshot)
+                || plot.provider != provider
+                || plot.kind != kind
+                || plot.currency != currency
+                || plot.palette.is_light != palette.is_light
+            {
+                *slot = None;
+            }
+        }
+        let entity = slot.get_or_insert_with(|| {
+            cx.new(|_| Self {
+                snapshot,
+                provider,
+                currency,
+                palette: *palette,
+                kind,
+                bounds: Rc::default(),
+                hovered: None,
+                cell: None,
+                grid: None,
+            })
+        });
+        let height = match kind {
+            PlotKind::Capacity(_) => weekly_capacity::CHART_HEIGHT,
+            PlotKind::Tps(_) => tps_timeline::CHART_HEIGHT,
+            PlotKind::Heatmap => daily_heatmap::CHART_HEIGHT,
+        };
+        gpui::AnyView::from(entity.clone()).cached(
+            gpui::StyleRefinement::default()
+                .w_full()
+                .h(px(height))
+                .flex_shrink_0(),
+        )
+    }
+}
+
+impl gpui::Render for RadarPlot {
+    fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(snapshot) = self.snapshot.upgrade() else {
+            return div().into_any_element();
+        };
+        let vm = &snapshot.dashboard;
+        let provider = &vm.providers[self.provider];
+        let entity = cx.entity().downgrade();
+        let hover = move |idx, _: &mut gpui::Window, cx: &mut gpui::App| {
+            let _ = entity.update(cx, |this, cx| {
+                if this.hovered != idx {
+                    this.hovered = idx;
+                    cx.notify();
+                }
+            });
+        };
+        match self.kind {
+            PlotKind::Capacity(metric) => {
+                let radar = &provider.anti_nerf;
+                render_weekly_capacity_chart(
+                    provider.provider,
+                    &radar.history_weeks,
+                    radar.baseline_4w_usd,
+                    radar.baseline_sample_count,
+                    vm.usd_to_cny,
+                    self.currency,
+                    metric,
+                    self.hovered,
+                    self.bounds.clone(),
+                    &self.palette,
+                    hover,
+                )
+            }
+            PlotKind::Tps(index) => {
+                let tps = index
+                    .and_then(|i| provider.tps_by_model_tier.get(i))
+                    .unwrap_or(&provider.anti_throttle);
+                render_tps_timeline_chart(
+                    &tps.history_7d_samples,
+                    tps.baseline_7d_p50_tps,
+                    tps.baseline_7d_p90_tps,
+                    self.hovered,
+                    self.bounds.clone(),
+                    &self.palette,
+                    hover,
+                )
+            }
+            PlotKind::Heatmap => {
+                let grid = self
+                    .grid
+                    .get_or_insert_with(|| Rc::new(HeatmapGrid::new(vm, provider)));
+                let entity = cx.entity().downgrade();
+                render_daily_heatmap_chart(
+                    grid,
+                    self.currency,
+                    self.cell,
+                    self.bounds.clone(),
+                    &self.palette,
+                    move |cell, _, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.cell != cell {
+                                this.cell = cell;
+                                cx.notify();
+                            }
+                        });
+                    },
+                )
+            }
+        }
+    }
+}
 
 pub fn render_radar_tab(
     view: &mut MainPanelView,
@@ -55,12 +205,9 @@ pub fn render_radar_tab(
         render_provider_switcher(&enabled, provider.provider, palette, cx, |this, pid| {
             this.radar_provider = pid;
             this.cycle_list.reset(0);
-            this.capacity_hover_idx = None;
             this.expanded_cycle_key = None;
             this.tps_model_id = None;
             this.tps_tier = None;
-            this.tps_hover_idx = None;
-            this.heatmap_hover = None;
         });
 
     div()
@@ -72,9 +219,11 @@ pub fn render_radar_tab(
         .child(render_weekly_capacity_section(
             view, snapshot, index, currency, palette, cx,
         ))
-        .child(render_tps_timeline_section(view, provider, palette, cx))
+        .child(render_tps_timeline_section(
+            view, snapshot, index, currency, palette, cx,
+        ))
         .child(render_heatmap_section(
-            view, provider, vm, currency, palette, cx,
+            view, snapshot, index, currency, palette, cx,
         ))
         .child(render_weekly_bill_section(
             Arc::clone(snapshot),
@@ -167,7 +316,7 @@ pub fn render_provider_switcher(
 }
 
 fn render_weekly_capacity_section(
-    view: &MainPanelView,
+    view: &mut MainPanelView,
     snapshot: &Arc<PublishedSnapshots>,
     provider_index: usize,
     currency: CurrencyMode,
@@ -269,6 +418,16 @@ fn render_weekly_capacity_section(
 
     // Right axis toggle
     let metric = view.capacity_right_metric;
+    let chart = RadarPlot::cached(
+        &mut view.radar_plots.capacity,
+        snapshot,
+        provider_index,
+        currency,
+        palette,
+        PlotKind::Capacity(metric),
+        cx,
+    );
+
     let metric_btn = |target: CapacityRightMetric, label: &'static str, id: &'static str| {
         let on = metric == target;
         div()
@@ -306,28 +465,6 @@ fn render_weekly_capacity_section(
             }))
             .child(label)
     };
-
-    let entity = cx.entity().downgrade();
-    let chart = render_weekly_capacity_chart(
-        provider.provider,
-        &radar.history_weeks,
-        radar.baseline_4w_usd,
-        radar.baseline_sample_count,
-        fx,
-        currency,
-        metric,
-        view.capacity_hover_idx,
-        Rc::clone(&view.capacity_plot_bounds),
-        palette,
-        move |idx, _window, cx| {
-            let _ = entity.update(cx, |this, cx| {
-                if this.capacity_hover_idx != idx {
-                    this.capacity_hover_idx = idx;
-                    cx.notify();
-                }
-            });
-        },
-    );
 
     // Legend bar
     let bar_dot = match provider.provider {
@@ -1046,11 +1183,14 @@ fn render_cycle_detail_drawer(
 }
 
 fn render_tps_timeline_section(
-    view: &MainPanelView,
-    provider: &ProviderView,
+    view: &mut MainPanelView,
+    snapshot: &Arc<PublishedSnapshots>,
+    index: usize,
+    currency: CurrencyMode,
     palette: &ThemePalette,
     cx: &mut Context<MainPanelView>,
 ) -> gpui::Div {
+    let provider = &snapshot.dashboard.providers[index];
     let entries = &provider.tps_by_model_tier;
     let mut model_ids: Vec<String> = Vec::new();
     for e in entries {
@@ -1078,9 +1218,11 @@ fn render_tps_timeline_section(
         .or_else(|| tiers.first().copied())
         .unwrap_or(provider.anti_throttle.service_tier);
 
-    let active_tps: &AntiThrottleView = entries
+    let selected = entries
         .iter()
-        .find(|e| e.primary_model == selected_model && e.service_tier == selected_tier)
+        .position(|e| e.primary_model == selected_model && e.service_tier == selected_tier);
+    let active_tps = selected
+        .map(|i| &entries[i])
         .unwrap_or(&provider.anti_throttle);
 
     let (tps_bg, tps_border, tps_fg) =
@@ -1097,7 +1239,6 @@ fn render_tps_timeline_section(
 
     let entity_model = cx.entity().downgrade();
     let entity_tier = cx.entity().downgrade();
-    let entity_hover = cx.entity().downgrade();
 
     let mut controls = div().flex().flex_row().items_center().gap(px(8.0));
     if !model_options.is_empty() {
@@ -1118,7 +1259,6 @@ fn render_tps_timeline_section(
                 let _ = entity_model.update(cx, |this, cx| {
                     this.tps_model_id = Some(val);
                     this.tps_tier = None;
-                    this.tps_hover_idx = None;
                     this.open_select = None;
                     cx.notify();
                 });
@@ -1142,7 +1282,6 @@ fn render_tps_timeline_section(
             move |val, _, cx| {
                 let _ = entity_tier.update(cx, |this, cx| {
                     this.tps_tier = Some(ServiceTier::parse_loose(&val));
-                    this.tps_hover_idx = None;
                     this.open_select = None;
                     cx.notify();
                 });
@@ -1150,21 +1289,14 @@ fn render_tps_timeline_section(
         )));
     }
 
-    let chart = render_tps_timeline_chart(
-        &active_tps.history_7d_samples,
-        active_tps.baseline_7d_p50_tps,
-        active_tps.baseline_7d_p90_tps,
-        view.tps_hover_idx,
-        Rc::clone(&view.tps_plot_bounds),
+    let chart = RadarPlot::cached(
+        &mut view.radar_plots.tps,
+        snapshot,
+        index,
+        currency,
         palette,
-        move |idx, _window, cx| {
-            let _ = entity_hover.update(cx, |this, cx| {
-                if this.tps_hover_idx != idx {
-                    this.tps_hover_idx = idx;
-                    cx.notify();
-                }
-            });
-        },
+        PlotKind::Tps(selected),
+        cx,
     );
 
     div()
@@ -1239,38 +1371,21 @@ fn render_tps_timeline_section(
 
 fn render_heatmap_section(
     view: &mut MainPanelView,
-    provider: &ProviderView,
-    vm: &DashboardViewModel,
+    snapshot: &Arc<PublishedSnapshots>,
+    index: usize,
     currency: CurrencyMode,
     palette: &ThemePalette,
     cx: &mut Context<MainPanelView>,
 ) -> gpui::Div {
-    let entity = cx.entity().downgrade();
-    let usage_history_from = &vm.usage_history_from;
-    if view
-        .heatmap_grid
-        .as_ref()
-        .is_some_and(|grid| grid.revision != vm.revision || grid.provider != provider.provider)
-    {
-        view.heatmap_grid = None;
-    }
-    let grid = view
-        .heatmap_grid
-        .get_or_insert_with(|| Rc::new(HeatmapGrid::new(vm, provider)));
-    let chart = render_daily_heatmap_chart(
-        grid,
+    let usage_history_from = &snapshot.dashboard.usage_history_from;
+    let chart = RadarPlot::cached(
+        &mut view.radar_plots.heatmap,
+        snapshot,
+        index,
         currency,
-        view.heatmap_hover,
-        Rc::clone(&view.heatmap_plot_bounds),
         palette,
-        move |cell, _window, cx| {
-            let _ = entity.update(cx, |this, cx| {
-                if this.heatmap_hover != cell {
-                    this.heatmap_hover = cell;
-                    cx.notify();
-                }
-            });
-        },
+        PlotKind::Heatmap,
+        cx,
     );
 
     div()
@@ -1308,7 +1423,15 @@ fn render_heatmap_section(
                         }),
                 ),
         )
-        .child(chart)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(chart)
+                .child(render_heatmap_legend(palette)),
+        )
 }
 
 fn render_weekly_bill_section(

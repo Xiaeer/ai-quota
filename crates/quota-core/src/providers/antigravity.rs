@@ -748,6 +748,8 @@ struct AgyFileState {
     pending_timing: Option<PendingTimingState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anchor_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_len: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -766,6 +768,8 @@ pub struct AntigravityProvider {
     scope: String,
     file_recheck: FileRecheck,
     last_live_mtime_ms: i64,
+    settings_state: Option<AgyStatuslineState>,
+    discovery_ready: bool,
     #[cfg(test)]
     pre_scan_hook: Option<PreScanHook>,
     #[cfg(test)]
@@ -822,6 +826,8 @@ impl AntigravityProvider {
             scope,
             file_recheck: FileRecheck::default(),
             last_live_mtime_ms: 0,
+            settings_state: None,
+            discovery_ready: false,
             #[cfg(test)]
             pre_scan_hook: None,
             #[cfg(test)]
@@ -857,7 +863,16 @@ impl QuotaProvider for AntigravityProvider {
         ledger: &mut Ledger,
         now_ms: i64,
     ) -> Result<ProviderScanOutput> {
-        collect_with_retry(|| self.collect_once(ledger, now_ms, false))
+        collect_with_retry(|| self.collect_once(ledger, now_ms, false, None))
+    }
+
+    fn collect_changed(
+        &mut self,
+        ledger: &mut Ledger,
+        now_ms: i64,
+        paths: &[PathBuf],
+    ) -> Result<ProviderScanOutput> {
+        collect_with_retry(|| self.collect_once(ledger, now_ms, false, Some(paths)))
     }
 
     fn verify_and_collect(
@@ -865,7 +880,7 @@ impl QuotaProvider for AntigravityProvider {
         ledger: &mut Ledger,
         now_ms: i64,
     ) -> Result<ProviderScanOutput> {
-        collect_with_retry(|| self.collect_once(ledger, now_ms, true))
+        collect_with_retry(|| self.collect_once(ledger, now_ms, true, None))
     }
 }
 
@@ -875,9 +890,21 @@ impl AntigravityProvider {
         ledger: &mut Ledger,
         now_ms: i64,
         verify_unchanged: bool,
+        changed: Option<&[PathBuf]>,
     ) -> Result<Option<ProviderScanOutput>> {
         let mut out = ProviderScanOutput::default();
-        let state = statusline_state(&self.settings_path);
+        let touched = |path: &Path| {
+            changed.is_none_or(|paths| {
+                let root = PathBuf::from(normalize_prefix_path(path));
+                paths
+                    .iter()
+                    .any(|p| p.starts_with(&root) || root.starts_with(p))
+            })
+        };
+        if self.settings_state.is_none() || touched(&self.settings_path) {
+            self.settings_state = Some(statusline_state(&self.settings_path));
+        }
+        let state = self.settings_state.unwrap();
         out.diagnostics.statusline_configured = Some(state == AgyStatuslineState::Configured);
         out.diagnostics.statusline_state = Some(state);
 
@@ -912,7 +939,9 @@ impl AntigravityProvider {
         let mut discovery_warnings = Vec::new();
         let mut discovery_complete = true;
         let mut groups: BTreeMap<String, Vec<ConversationJob>> = BTreeMap::new();
-        for root in &self.roots {
+        // Live quota and Codex updates do not require walking every AGY transcript.
+        let scan_logs = !self.discovery_ready || self.roots.iter().any(|r| touched(&r.path));
+        for root in self.roots.iter().filter(|_| scan_logs) {
             let (jobs, complete) =
                 collect_conversation_jobs(&root.path, &root.source, &mut discovery_warnings);
             discovery_complete &= complete;
@@ -950,7 +979,9 @@ impl AntigravityProvider {
                             scope,
                             path,
                             &meta,
-                            |state: &AgyFileState| state.anchor_hash.as_deref(),
+                            |state: &AgyFileState| {
+                                (state.anchor_hash.as_deref(), state.partial_len)
+                            },
                             recheck,
                         )?;
                         plans.push((plan, source));
@@ -1035,6 +1066,7 @@ impl AntigravityProvider {
                     if scan_full_group && plan.has_history {
                         staged.replaced_paths.push(plan.source_path.clone());
                     }
+                    start.state.partial_len = scanned.partial_len;
                     start.state.anchor_hash = Some(verified.anchor_hash);
                     staged.events.extend(scanned.events);
                     staged.checkpoints.push(ScanCheckpoint {
@@ -1067,6 +1099,7 @@ impl AntigravityProvider {
         let Some((ev_changed, snap_changed)) = batch.commit(ledger, scope, generation)? else {
             return Ok(None);
         };
+        self.discovery_ready = discovery_complete && out.diagnostics.warnings.is_empty();
         if let Some(mtime) = next_live_mtime {
             self.last_live_mtime_ms = mtime;
         }
@@ -1234,6 +1267,7 @@ struct AgyScanResult {
     parse_errors: usize,
     oversized_lines: usize,
     segment_hash: String,
+    partial_len: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1458,6 +1492,10 @@ fn scan_agy_file_incremental(
 
     Ok(AgyScanResult {
         end_offset: offset,
+        partial_len: {
+            let observed = std::io::Seek::stream_position(&mut reader)?;
+            (observed > offset).then_some(observed)
+        },
         events,
         parse_errors,
         oversized_lines,

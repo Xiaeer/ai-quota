@@ -1,10 +1,11 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, uri::Authority, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -15,7 +16,7 @@ use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use include_dir::{include_dir, Dir};
 use quota_core::config::WebServerConfig;
-use quota_core::{SessionRequestsQuery, WatchHub};
+use quota_core::{DashboardViewModel, SessionRequestsQuery, WatchHub};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -24,13 +25,7 @@ use tokio_stream::wrappers::WatchStream;
 
 static UI_DIST: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../ui/dist");
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebServerStatus {
-    pub running: bool,
-    pub port: u16,
-    pub url: Option<String>,
-}
+pub use quota_core::model::WebServerStatus;
 
 struct RunningServer {
     port: u16,
@@ -118,6 +113,7 @@ impl WebServerManager {
                 hub: hub.clone(),
                 shutdown: receiver.clone(),
                 stream_id: new_stream_id(),
+                dashboard_cache: Arc::default(),
             },
             port,
         );
@@ -140,6 +136,39 @@ struct WebState {
     hub: WatchHub,
     shutdown: watch::Receiver<bool>,
     stream_id: Arc<str>,
+    dashboard_cache: Arc<Mutex<Option<CachedDashboard>>>,
+}
+
+struct CachedDashboard {
+    snapshot: Weak<DashboardViewModel>,
+    json: Bytes,
+}
+
+impl WebState {
+    // One lazily encoded frame per running server. Weak identity avoids holding
+    // an obsolete dashboard alive or reusing a revision after reconfiguration.
+    fn dashboard_json(&self, dashboard: &Arc<DashboardViewModel>) -> serde_json::Result<Bytes> {
+        let mut cache = self
+            .dashboard_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let snapshot = Arc::downgrade(dashboard);
+        if let Some(frame) = cache
+            .as_ref()
+            .filter(|frame| frame.snapshot.ptr_eq(&snapshot))
+        {
+            return Ok(frame.json.clone());
+        }
+        let json = Bytes::from(serde_json::to_vec(&WebSnapshot {
+            snapshot: dashboard.as_ref(),
+            stream_id: &self.stream_id,
+        })?);
+        *cache = Some(CachedDashboard {
+            snapshot,
+            json: json.clone(),
+        });
+        Ok(json)
+    }
 }
 
 fn new_stream_id() -> Arc<str> {
@@ -218,11 +247,10 @@ struct WebSnapshot<'a, T> {
 
 async fn api_snapshot(State(state): State<WebState>) -> Response {
     match state.hub.published() {
-        Some(view) => Json(WebSnapshot {
-            snapshot: &view.dashboard,
-            stream_id: &state.stream_id,
-        })
-        .into_response(),
+        Some(view) => match state.dashboard_json(&view.dashboard) {
+            Ok(json) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
         None => (StatusCode::SERVICE_UNAVAILABLE, "本地用量快照正在初始化").into_response(),
     }
 }
@@ -268,17 +296,12 @@ async fn api_events(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let snapshots = state.hub.subscribe_published();
     let stream = WatchStream::new(snapshots)
-        .take_until(stopped(state.shutdown))
+        .take_until(stopped(state.shutdown.clone()))
         .filter_map(move |published| {
             let event = published.and_then(|view| {
-                Event::default()
-                    .event("dashboard")
-                    .json_data(WebSnapshot {
-                        snapshot: &view.dashboard,
-                        stream_id: &state.stream_id,
-                    })
-                    .ok()
-                    .map(Ok)
+                let json = state.dashboard_json(&view.dashboard).ok()?;
+                let data = std::str::from_utf8(&json).ok()?;
+                Some(Ok(Event::default().event("dashboard").data(data)))
             });
             std::future::ready(event)
         });
@@ -534,6 +557,7 @@ mod tests {
             hub: hub.clone(),
             shutdown: receiver,
             stream_id: new_stream_id(),
+            dashboard_cache: Arc::default(),
         }))
         .await
         .into_response();

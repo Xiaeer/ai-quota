@@ -14,7 +14,6 @@ anyhow.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 notify.workspace = true
-rayon.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, optional = true }
 rusqlite.workspace = true

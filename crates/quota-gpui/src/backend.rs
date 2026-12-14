@@ -1,28 +1,38 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "panels")]
 use anyhow::{anyhow, Context};
+#[cfg(feature = "panels")]
 use global_hotkey::hotkey::HotKey;
-use quota_core::config::{merge_config_edit, validate_config, PricingConfig, WebServerConfig};
+use quota_core::config::PricingConfig;
+#[cfg(feature = "panels")]
+use quota_core::config::{merge_config_edit, validate_config, WebServerConfig};
 use quota_core::model::{
     EffectivePricingRow, PricingDiffReport, SessionRequestsPage, SessionRequestsQuery,
 };
 use quota_core::pricing::PriceOverrideEdit;
+#[cfg(feature = "panels")]
 use quota_core::providers::antigravity::{
     configure_agy_statusline, default_agy_settings_path, statusline_command,
 };
 use quota_core::watcher::PublishedSnapshots;
 use quota_core::{AppConfig, WatchHub};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+#[cfg(feature = "panels")]
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
 use tokio::time::MissedTickBehavior;
 
+#[cfg(feature = "panels")]
 use crate::format::validate_external_url;
 use crate::settings::SettingsWriter;
-use crate::web_server::{WebServerManager, WebServerStatus};
+#[cfg(feature = "panels")]
+use crate::web_server::WebServerManager;
 use crate::{log_error, platform};
+use quota_core::model::WebServerStatus;
 
+#[cfg_attr(not(feature = "panels"), allow(dead_code))]
 pub enum AppEvent {
     Snapshot(Arc<PublishedSnapshots>),
     SettingsSaved {
@@ -65,6 +75,7 @@ pub enum AppEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panels"), allow(dead_code))]
 pub enum WebRequest {
     Start,
     Toggle,
@@ -72,6 +83,7 @@ pub enum WebRequest {
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(feature = "panels"), allow(dead_code))]
 pub enum PanelRpc {
     SaveFullConfig {
         base: Box<AppConfig>,
@@ -101,6 +113,7 @@ pub enum PanelRpc {
 }
 
 // Keep the last committed port with the listener. Opening the browser must not wait for a scan.
+#[cfg(feature = "panels")]
 struct WebState {
     manager: WebServerManager,
     port: u16,
@@ -125,7 +138,10 @@ impl Backend {
         start_snapshots(hub.clone(), event_tx.clone());
         start_alerts(hub.clone());
         tokio::spawn(refresh_worker(hub.clone(), refresh_rx, event_tx.clone()));
-        if crate::WITH_PANELS {
+        #[cfg(not(feature = "panels"))]
+        drop((web_rx, rpc_rx));
+        #[cfg(feature = "panels")]
+        {
             let web_manager = Arc::new(AsyncMutex::new(WebState {
                 manager: WebServerManager::default(),
                 port: config.web_server.port,
@@ -243,6 +259,7 @@ fn report_error(events: &UnboundedSender<AppEvent>, error: String) {
     let _ = events.send(AppEvent::Error(error));
 }
 
+#[cfg(feature = "panels")]
 async fn web_worker(
     hub: WatchHub,
     web_manager: Arc<AsyncMutex<WebState>>,
@@ -287,6 +304,7 @@ async fn web_worker(
     web_manager.lock().await.manager.stop().await;
 }
 
+#[cfg(feature = "panels")]
 async fn apply_web(
     manager: &mut WebServerManager,
     hub: &WatchHub,
@@ -312,6 +330,7 @@ async fn apply_web(
     });
 }
 
+#[cfg(feature = "panels")]
 async fn rpc_worker(
     hub: WatchHub,
     web_manager: Arc<AsyncMutex<WebState>>,
@@ -434,6 +453,7 @@ async fn rpc_worker(
     }
 }
 
+#[cfg(feature = "panels")]
 async fn save_full_config_inner(
     hub: &WatchHub,
     web_manager: &Arc<AsyncMutex<WebState>>,
@@ -497,6 +517,7 @@ async fn save_full_config_inner(
 }
 
 // Commit and refresh are separate outcomes. Never discard a committed change on scan failure.
+#[cfg(feature = "panels")]
 async fn refresh_after_save(hub: &WatchHub) -> Option<String> {
     let hub = hub.clone();
     spawn_blocking(move || hub.refresh_after_config_change())
@@ -507,6 +528,7 @@ async fn refresh_after_save(hub: &WatchHub) -> Option<String> {
         .map(|err| format!("数据刷新失败，{err:#}。请重试刷新"))
 }
 
+#[cfg(feature = "panels")]
 async fn mutate_pricing_override(
     hub: &WatchHub,
     model_id: String,
@@ -525,6 +547,7 @@ async fn mutate_pricing_override(
     Ok((pricing, notice, refresh_after_save(hub).await))
 }
 
+#[cfg(feature = "panels")]
 fn resolve_sibling_cli() -> anyhow::Result<std::path::PathBuf> {
     let filename = if cfg!(windows) {
         "ai-quota-cli.exe"

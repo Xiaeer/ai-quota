@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{self, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -235,9 +235,22 @@ impl QuotaEngine {
     }
 
     fn refresh_inner(&mut self, mode: RefreshMode, now_ms: i64) -> Result<(bool, Vec<AlertEvent>)> {
+        self.refresh_sources(mode, now_ms, None)
+    }
+
+    fn refresh_sources(
+        &mut self,
+        mode: RefreshMode,
+        now_ms: i64,
+        dirty: Option<&[PathBuf]>,
+    ) -> Result<(bool, Vec<AlertEvent>)> {
         let automatic = mode == RefreshMode::Automatic;
         let force_rebuild = matches!(mode, RefreshMode::Verify | RefreshMode::Rebuild);
-        let pricing_changed = self.refresh_pricing();
+        let pricing_changed = dirty.is_none_or(|paths| {
+            PricingInputs::paths(&self.fetched_pricing_path)
+                .iter()
+                .any(|path| paths.contains(&PathBuf::from(normalize_prefix_path(path))))
+        }) && self.refresh_pricing();
         let rebuild_all = force_rebuild || pricing_changed || self.snapshot_needs_refresh(now_ms);
         let mut any_changed = rebuild_all;
         let scopes = self.scopes();
@@ -264,6 +277,8 @@ impl QuotaEngine {
             });
             let out = if mode == RefreshMode::Verify {
                 collector.verify_and_collect(&mut self.ledger, now_ms)?
+            } else if let Some(paths) = dirty {
+                collector.collect_changed(&mut self.ledger, now_ms, paths)?
             } else if automatic {
                 collector.collect_automatic(&mut self.ledger, now_ms)?
             } else {
@@ -279,7 +294,19 @@ impl QuotaEngine {
 
         let current_generations = self.read_generations(&active)?;
         if any_changed || current_generations != self.data_generations {
-            for scope in &active {
+            // Only acquire a write lock when something actually expired.
+            // An indexed check also catches newly imported old rows immediately.
+            let mut expired = Vec::new();
+            for &scope in &active {
+                if !self.ledger.has_expired(
+                    scope,
+                    now_ms,
+                    self.config.usage_retention_days,
+                    self.config.snapshot_retention_days,
+                )? {
+                    continue;
+                }
+                expired.push(scope);
                 archive_completed_cycles_before_prune(
                     &mut self.ledger,
                     &self.pricing,
@@ -290,7 +317,7 @@ impl QuotaEngine {
                 )?;
             }
             self.ledger.prune_scopes(
-                active.iter().copied(),
+                expired,
                 now_ms,
                 self.config.usage_retention_days,
                 self.config.snapshot_retention_days,
@@ -496,15 +523,37 @@ impl WatchSchedule {
         }
     }
 
-    fn matches(&self, event: &Event) -> bool {
-        !event.kind.is_access()
-            && (event.need_rescan()
-                || event.paths.iter().any(|path| {
-                    let path = PathBuf::from(normalize_prefix_path(path));
-                    self.paths
-                        .iter()
-                        .any(|source| path.starts_with(source) || source.starts_with(&path))
-                }))
+    fn record(&self, event: &Event, pending: &mut PendingPaths) -> bool {
+        if event.kind.is_access() {
+            return false;
+        }
+        if event.need_rescan() || event.paths.is_empty() {
+            pending.full = true;
+            return true;
+        }
+        let mut matched = false;
+        for path in &event.paths {
+            let path = PathBuf::from(normalize_prefix_path(path));
+            if self
+                .paths
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(&path))
+            {
+                matched = true;
+                if pending.paths.len() >= 256
+                    || !event.kind.is_modify()
+                    || matches!(
+                        event.kind,
+                        notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    )
+                {
+                    pending.full = true;
+                } else if !pending.full {
+                    pending.paths.insert(path);
+                }
+            }
+        }
+        matched
     }
 
     fn targets(&self) -> HashMap<PathBuf, RecursiveMode> {
@@ -531,6 +580,7 @@ impl WatchSchedule {
 
 #[derive(Clone)]
 struct Updates {
+    deadline_changed: Arc<tokio::sync::Notify>,
     deferred_logs_ms: Arc<AtomicI64>,
     dashboard: broadcast::Sender<DashboardViewModel>,
     pill: broadcast::Sender<PillSnapshot>,
@@ -546,13 +596,25 @@ pub struct PublishedSnapshots {
 
 impl Updates {
     fn refresh(&self, engine: &mut QuotaEngine, mode: RefreshMode, now_ms: i64) -> Result<bool> {
-        let (changed, alerts) = engine.refresh_inner(mode, now_ms)?;
+        self.refresh_sources(engine, mode, now_ms, None)
+    }
+
+    fn refresh_sources(
+        &self,
+        engine: &mut QuotaEngine,
+        mode: RefreshMode,
+        now_ms: i64,
+        paths: Option<&[PathBuf]>,
+    ) -> Result<bool> {
+        let (changed, alerts) = engine.refresh_sources(mode, now_ms, paths)?;
         let deadline = engine
             .codex_provider
             .deferred_logs_ms
             .filter(|_| engine.config.codex.enabled)
             .unwrap_or(i64::MAX);
-        self.deferred_logs_ms.store(deadline, Ordering::Relaxed);
+        if self.deferred_logs_ms.swap(deadline, Ordering::Relaxed) != deadline {
+            self.deadline_changed.notify_one();
+        }
         if changed {
             self.publish(engine);
             self.deliver_alerts(engine, alerts);
@@ -572,6 +634,7 @@ impl Updates {
                 pill: Arc::clone(pill),
                 next_rolling_expiry_ms: engine.next_rolling_expiry_ms,
             })));
+        self.deadline_changed.notify_one();
         // Native GPUI and WebUI share the watch snapshot. Only legacy broadcast
         // clients need owned copies.
         if self.dashboard.receiver_count() > 0 {
@@ -623,6 +686,7 @@ impl WatchHub {
         let (published, _) = watch::channel(None);
         let (alerts, alert_rx) = mpsc::unbounded_channel();
         let updates = Updates {
+            deadline_changed: Arc::default(),
             deferred_logs_ms: Arc::new(AtomicI64::new(i64::MAX)),
             dashboard,
             pill,
@@ -953,6 +1017,42 @@ fn reconcile_watches(
     }
 }
 
+#[derive(Default)]
+struct PendingPaths {
+    paths: HashSet<PathBuf>,
+    full: bool,
+}
+
+fn next_scan(
+    updates: &Updates,
+    last_run: Instant,
+    idle: Instant,
+    debounce: Option<Instant>,
+) -> Instant {
+    let now = Instant::now();
+    let wall_ms = Utc::now().timestamp_millis();
+    let mut due = idle.min(debounce.unwrap_or(idle));
+    let mut deadline = updates.deferred_logs_ms.load(Ordering::Relaxed);
+    if let Some(snapshot) = updates.published.borrow().as_ref() {
+        for expiry in snapshot.next_rolling_expiry_ms.into_iter().chain(
+            snapshot
+                .pill
+                .providers
+                .iter()
+                .filter_map(|badge| badge.reset_at_ms),
+        ) {
+            deadline = deadline.min(expiry);
+        }
+    }
+    if deadline != i64::MAX {
+        let delay = Duration::from_millis(deadline.saturating_sub(wall_ms).max(0) as u64);
+        if let Some(at) = now.checked_add(delay) {
+            due = due.min(at);
+        }
+    }
+    due.max(last_run + Duration::from_millis(MIN_AUTO_REFRESH_GAP_MS))
+}
+
 async fn watch_sources(
     engine: Arc<Mutex<QuotaEngine>>,
     updates: Updates,
@@ -961,8 +1061,18 @@ async fn watch_sources(
 ) {
     let (fs_tx, mut fs_rx) = mpsc::channel(1);
     let event_schedule = schedule_rx.clone();
+    let pending = Arc::new(Mutex::new(PendingPaths::default()));
+    let pending_events = pending.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if event.is_ok_and(|event| event_schedule.borrow().matches(&event)) {
+        let mut changes = pending_events.lock().unwrap();
+        let relevant = match event {
+            Ok(event) => event_schedule.borrow().record(&event, &mut changes),
+            Err(_) => {
+                changes.full = true;
+                true
+            }
+        };
+        if relevant {
             let _ = fs_tx.try_send(());
         }
     })
@@ -973,10 +1083,11 @@ async fn watch_sources(
     let mut last_run = Instant::now();
     let mut idle_deadline = last_run + schedule.idle;
     let mut debounce_deadline = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
 
     loop {
+        let wake = next_scan(&updates, last_run, idle_deadline, debounce_deadline);
         let mode = tokio::select! {
+            _ = updates.deadline_changed.notified() => continue,
             requested = force_rx.recv() => {
                 let Some(requested) = requested else { break };
                 requested
@@ -984,6 +1095,7 @@ async fn watch_sources(
             Ok(()) = schedule_rx.changed() => {
                 schedule = schedule_rx.borrow_and_update().clone();
                 reconcile_watches(watcher.as_mut(), &mut watched, &schedule);
+                pending.lock().unwrap().full = true;
                 idle_deadline = Instant::now() + schedule.idle;
                 continue;
             }
@@ -991,39 +1103,31 @@ async fn watch_sources(
                 debounce_deadline = Some(Instant::now() + Duration::from_millis(WATCH_DEBOUNCE_MS));
                 continue;
             }
-            _ = tick.tick() => {
-                let now = Instant::now();
-                if now.duration_since(last_run) < Duration::from_millis(MIN_AUTO_REFRESH_GAP_MS) {
-                    continue;
-                }
-                let due = now >= idle_deadline
-                    || Utc::now().timestamp_millis() >= updates.deferred_logs_ms.load(Ordering::Relaxed)
-                    || debounce_deadline.is_some_and(|deadline| now >= deadline)
-                    || updates.published.borrow().as_ref().is_some_and(|snapshot| {
-                        let now_ms = Utc::now().timestamp_millis();
-                        snapshot.next_rolling_expiry_ms.is_some_and(|expiry| expiry <= now_ms)
-                        || snapshot.pill.providers.iter().any(|badge| {
-                            badge.reset_at_ms.is_some_and(|reset| reset <= now_ms)
-                        })
-                    });
-                if !due {
-                    continue;
-                }
-                RefreshMode::Automatic
-            }
+            _ = tokio::time::sleep_until(wake.into()) => RefreshMode::Automatic,
         };
 
+        let changes = std::mem::take(&mut *pending.lock().unwrap());
+        // An idle sweep is mandatory even under continuous activity. A rename,
+        // dropped notification, or unknown path must never imply deletion.
+        let full =
+            changes.full || mode != RefreshMode::Automatic || Instant::now() >= idle_deadline;
+        let paths = (!full).then(|| changes.paths.into_iter().collect::<Vec<_>>());
         debounce_deadline = None;
         reconcile_watches(watcher.as_mut(), &mut watched, &schedule);
         let scan_engine = Arc::clone(&engine);
         let scan_updates = updates.clone();
-        let changed = match tokio::task::spawn_blocking(move || {
+        let succeeded = match tokio::task::spawn_blocking(move || {
             let mut engine = scan_engine.lock().ok()?;
-            Some(scan_updates.refresh(&mut engine, mode, Utc::now().timestamp_millis()))
+            Some(scan_updates.refresh_sources(
+                &mut engine,
+                mode,
+                Utc::now().timestamp_millis(),
+                paths.as_deref(),
+            ))
         })
         .await
         {
-            Ok(Some(Ok(changed))) => changed,
+            Ok(Some(Ok(_))) => true,
             Ok(Some(Err(err))) => {
                 eprintln!("本地扫描失败: {err:#}");
                 false
@@ -1031,7 +1135,10 @@ async fn watch_sources(
             _ => break,
         };
         last_run = Instant::now();
-        if changed || mode != RefreshMode::Automatic || last_run >= idle_deadline {
+        if !succeeded {
+            pending.lock().unwrap().full = true;
+            idle_deadline = last_run + schedule.idle.min(Duration::from_secs(5));
+        } else if full {
             idle_deadline = last_run + schedule.idle;
         }
     }

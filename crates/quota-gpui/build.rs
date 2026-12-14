@@ -2,7 +2,9 @@
 mod frontend_build;
 
 fn main() {
-    frontend_build::prepare();
+    if cfg!(feature = "panels") {
+        frontend_build::prepare();
+    }
 
     #[cfg(windows)]
     {

@@ -95,11 +95,26 @@ pub fn run(
     let pill_handle =
         open_pill_window(store.clone(), &initial_config, cx).expect("创建原生悬浮胶囊窗口失败");
 
+    let watch_fullscreen =
+        |config: &AppConfig| config.desktop.show_pill && config.desktop.pill_hide_fullscreen;
+    let (fullscreen_tx, mut fullscreen_rx) =
+        tokio::sync::watch::channel(watch_fullscreen(&initial_config));
     // AppKit queries must run on the UI thread.
     let events = backend.event_tx.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut last = false;
         while !events.is_closed() {
+            let enabled = *fullscreen_rx.borrow_and_update();
+            if !enabled {
+                if last {
+                    last = false;
+                    let _ = events.send(AppEvent::FullscreenChanged(false));
+                }
+                if fullscreen_rx.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
             #[cfg(target_os = "macos")]
             let active = platform::is_fullscreen_app_active();
             #[cfg(not(target_os = "macos"))]
@@ -113,7 +128,10 @@ pub fn run(
                     break;
                 }
             }
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = cx.background_executor().timer(Duration::from_secs(2)) => {},
+                result = fullscreen_rx.changed() => if result.is_err() { break; },
+            }
         }
     })
     .detach();
@@ -122,8 +140,11 @@ pub fn run(
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut quit_requested: Option<Instant> = None;
         let mut hover = HoverState::default();
+        #[cfg(windows)]
+        let mut last_order_check = Instant::now();
         let cache = initial_config.desktop.window_cache;
         let mut main_panel = WindowCache::<MainPanelView>::new(cache.panel_seconds);
+        main_panel.on_release = Some(MainPanelView::release_caches);
         let mut panel_placement = None;
         let mut quick_view = WindowCache::new(cache.popover_seconds);
         // Release GPUI borrows before native resize callbacks.
@@ -320,6 +341,7 @@ pub fn run(
                                 s.currency_override = None;
                             }
                             s.config = *saved;
+                            fullscreen_tx.send_replace(watch_fullscreen(&s.config));
                             s.web_status = status;
                             s.web_error = None;
                             if repair {
@@ -535,10 +557,14 @@ pub fn run(
                     if pill {
                         // Auto-hide and Explorer restarts can change Z order without a focus change.
                         #[cfg(windows)]
-                        if let Some(native) = pill_native {
+                        if let Some(native) = pill_native
+                            && now.duration_since(last_order_check) >= Duration::from_secs(10)
+                        {
+                            last_order_check = now;
                             platform::restore_pill_order(native);
                         }
-                        let _ = pill_handle.update(cx, |_, _, cx| cx.notify());
+                        let _ = pill_handle
+                            .update(cx, |view, window, cx| view.refresh_clock(window, cx));
                     }
                     if popover && let Some(handle) = quick_view.handle {
                         let _ = handle.update(cx, |_, _, cx| cx.notify());
@@ -553,7 +579,7 @@ pub fn run(
                 }
                 Next::Event(AppEvent::FullscreenChanged(fs_active)) => {
                     let hide_on_fs = cx
-                        .read_entity(&store, |s, _| s.config.desktop.pill_hide_fullscreen)
+                        .read_entity(&store, |s, _| watch_fullscreen(&s.config))
                         .unwrap_or(false);
                     let next_hidden = hide_on_fs && fs_active;
                     if next_hidden != hover.fullscreen_hidden {
@@ -889,6 +915,9 @@ pub fn run(
                                 }
                                 Preference::ToggleShowPill => {
                                     desktop.show_pill = !desktop.show_pill;
+                                    fullscreen_tx.send_replace(
+                                        desktop.show_pill && desktop.pill_hide_fullscreen,
+                                    );
                                     if !desktop.show_pill {
                                         hover.pill_hovered = false;
                                         s.pill_hovered = false;

@@ -19,7 +19,7 @@ const PAD_LEFT: f32 = 52.0;
 const PAD_RIGHT: f32 = 22.0;
 const PAD_TOP: f32 = 12.0;
 const PAD_BOTTOM: f32 = 28.0;
-const CHART_HEIGHT: f32 = 226.0;
+pub const CHART_HEIGHT: f32 = 226.0;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_tps_timeline_chart(

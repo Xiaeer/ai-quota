@@ -60,6 +60,7 @@ $localPaths = $pathMappings | ForEach-Object { $_.From }
 $inspectInstaller = @'
 const fs = require("node:fs");
 const { spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const path = require("node:path");
 const [, , sevenZip, installer, releaseDir, ...localPaths] = process.argv;
 const normalizePath = value => value.replace(/[\\/]+/g, "/").toLowerCase();
@@ -98,8 +99,11 @@ const contents = listing.split(/\r?\n----------\r?\n/)[1] ?? "";
 const entries = [...contents.matchAll(/^Path = (.+)\r?$/gm)].map(match => match[1].trimEnd());
 const app = "ai-quota-gpui.exe";
 const cli = "ai-quota-cli.exe";
+const icon = fs.readFileSync(path.join("crates", "quota-desktop", "icons", "icon.ico"));
+const iconName = "ai-quota-" + createHash("sha256").update(icon).digest("hex").slice(0, 8) + ".ico";
 const payload = entries.filter(entry => !entry.startsWith("$PLUGINSDIR\\"));
-if (payload.length !== 3 || payload.filter(file => file === app).length !== 2 || !payload.includes(cli)) {
+if (payload.length !== 4 || payload.filter(file => file === app).length !== 2
+    || !payload.includes(cli) || !payload.includes(iconName)) {
   throw new Error("Unexpected installer payload: " + payload.join(", "));
 }
 if (entries.some(entry => /webview2|ai-quota-desktop/i.test(entry))) {
@@ -134,6 +138,9 @@ for (const [index, entry] of entries.entries()) {
   const bytes = runArchiveCommand(["e", "-so", "-spd", "--", installer, entry]);
   if (!bytes.length || (/\.(exe|dll)$/i.test(entry) && bytes.subarray(0, 2).toString() !== "MZ")) {
     throw new Error("Could not inspect " + label + ".");
+  }
+  if (entry === iconName && !bytes.equals(icon)) {
+    throw new Error("Packaged shortcut icon differs from the app icon.");
   }
   if (entry === cli && !bytes.equals(fs.readFileSync(path.join(releaseDir, cli)))) {
     throw new Error("Packaged CLI differs from the release build.");
@@ -186,7 +193,10 @@ try {
     }
 
     New-Item -Path $nsisDir -ItemType Directory -Force | Out-Null
+    $icon = Join-Path $repoRoot 'crates\quota-desktop\icons\icon.ico'
+    $iconId = (Get-FileHash -LiteralPath $icon -Algorithm SHA256).Hash.Substring(0, 8).ToLowerInvariant()
     $defines = @(
+        "/DICON_ID=$iconId"
         "/DVERSION=$version"
         "/DRELEASE_DIR=$releaseDir"
         "/DINSTALLER=$installerPath"

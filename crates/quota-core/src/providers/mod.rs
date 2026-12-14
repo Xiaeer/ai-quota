@@ -41,6 +41,15 @@ pub trait QuotaProvider: Send {
         self.collect_incremental(ledger, now_ms)
     }
 
+    fn collect_changed(
+        &mut self,
+        ledger: &mut Ledger,
+        now_ms: i64,
+        _paths: &[PathBuf],
+    ) -> Result<ProviderScanOutput> {
+        self.collect_automatic(ledger, now_ms)
+    }
+
     fn verify_and_collect(
         &mut self,
         ledger: &mut Ledger,
@@ -155,12 +164,12 @@ impl<S: Clone + Default + DeserializeOwned> LogFilePlan<S> {
         scope: ScanScope<'_>,
         path: PathBuf,
         meta: &std::fs::Metadata,
-        saved_anchor: fn(&S) -> Option<&str>,
+        checkpoint_info: fn(&S) -> (Option<&str>, Option<u64>),
         recheck: bool,
     ) -> Result<Self> {
         let source_path = normalize_prefix_path(&path);
         let key = log_checkpoint_key(scope.provider, scope.key, &source_path);
-        let checkpoint = ledger.get_checkpoint(&key)?;
+        let checkpoint = ledger.file_checkpoint(&key, meta.len(), file_mtime_ms(meta), recheck)?;
         let has_history = checkpoint.is_some()
             || ledger.has_scan_history(scope.provider, scope.key, &source_path)?;
         let identity = file_identity_for_source(&source_path, meta);
@@ -172,8 +181,11 @@ impl<S: Clone + Default + DeserializeOwned> LogFilePlan<S> {
                         .parser_state_json
                         .as_deref()
                         .and_then(|json| serde_json::from_str::<S>(json).ok())
-                        .and_then(|state| saved_anchor(&state).map(str::to_owned));
-                    if saved.is_none() || file_anchor_hash(&path, len) != saved {
+                        .and_then(|state| checkpoint_info(&state).0.map(str::to_owned));
+                    if saved.as_ref().is_none_or(|hash| {
+                        hash_file_prefix(&path, len, !hash.starts_with("v2:")).as_ref()
+                            != Some(hash)
+                    }) {
                         Some(ScanStart::default())
                     } else {
                         None
@@ -188,9 +200,12 @@ impl<S: Clone + Default + DeserializeOwned> LogFilePlan<S> {
                     .as_deref()
                     .and_then(|json| serde_json::from_str::<S>(json).ok())
                     .unwrap_or_default();
-                let anchor = saved_anchor(&state).map(str::to_owned);
+                let (anchor, partial_len) = checkpoint_info(&state);
+                let anchor = anchor.map(str::to_owned);
                 // The post-scan pass validates this prefix and the staged suffix together.
-                if cp.byte_offset > 0 && anchor.is_none() {
+                if !recheck && partial_len == Some(len) && cp.mtime_ms == file_mtime_ms(meta) {
+                    None
+                } else if cp.byte_offset > 0 && anchor.is_none() {
                     Some(ScanStart::default())
                 } else {
                     Some(ScanStart {
@@ -280,6 +295,10 @@ pub fn normalize_prefix_path(path: &Path) -> String {
 /// fixed 64 KiB buffer, so ANY in-place modification anywhere before `byte_offset` (even inside
 /// large files > 64 KiB that also grew via append) is guaranteed to trigger a full rescan from 0.
 pub fn file_anchor_hash(path: &Path, byte_offset: u64) -> Option<String> {
+    hash_file_prefix(path, byte_offset, false)
+}
+
+fn hash_file_prefix(path: &Path, byte_offset: u64, legacy: bool) -> Option<String> {
     if byte_offset == 0 {
         return Some(String::new());
     }
@@ -290,7 +309,9 @@ pub fn file_anchor_hash(path: &Path, byte_offset: u64) -> Option<String> {
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(byte_offset.to_le_bytes());
+    if legacy {
+        hasher.update(byte_offset.to_le_bytes());
+    }
 
     let mut reader = file.take(byte_offset);
     let mut buf = [0u8; 64 * 1024];
@@ -307,7 +328,8 @@ pub fn file_anchor_hash(path: &Path, byte_offset: u64) -> Option<String> {
         return None;
     }
 
-    Some(digest_to_hex(&hasher.finalize()))
+    let hash = digest_to_hex(&hasher.finalize());
+    Some(if legacy { hash } else { format!("v2:{hash}") })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,15 +381,19 @@ pub fn verify_file_anchor_after_scan(
     }
 
     let mut new_hasher = Sha256::new();
-    new_hasher.update(end_offset.to_le_bytes());
+    // v2 hashes the bytes alone. Finalize a clone at the old boundary, then
+    // continue the same SHA state. Legacy anchors include a length prefix.
 
     let mut buf = [0u8; 64 * 1024];
 
     // Phase 1: verify unchanged prefix `[0..start_offset]`
     if start_offset > 0 {
         let expected = expected_old_anchor?;
-        let mut old_hasher = Sha256::new();
-        old_hasher.update(start_offset.to_le_bytes());
+        let mut legacy = (!expected.starts_with("v2:")).then(|| {
+            let mut hash = Sha256::new();
+            hash.update(start_offset.to_le_bytes());
+            hash
+        });
         let mut remaining = start_offset;
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
@@ -375,11 +401,14 @@ pub fn verify_file_anchor_after_scan(
             if n == 0 {
                 return None;
             }
-            old_hasher.update(&buf[..n]);
+            if let Some(hash) = &mut legacy {
+                hash.update(&buf[..n]);
+            }
             new_hasher.update(&buf[..n]);
             remaining -= n as u64;
         }
-        if digest_to_hex(&old_hasher.finalize()) != expected {
+        let old = legacy.unwrap_or_else(|| new_hasher.clone());
+        if digest_to_hex(&old.finalize()) != expected.strip_prefix("v2:").unwrap_or(expected) {
             return None;
         }
     }
@@ -393,16 +422,24 @@ pub fn verify_file_anchor_after_scan(
         if n == 0 {
             return None;
         }
-        seg_hasher.update(&buf[..n]);
+        if start_offset != 0 {
+            seg_hasher.update(&buf[..n]);
+        }
         new_hasher.update(&buf[..n]);
         remaining -= n as u64;
     }
-    if digest_to_hex(&seg_hasher.finalize()) != parsed_segment_hash {
+    let new_hash = digest_to_hex(&new_hasher.finalize());
+    let segment = if start_offset == 0 {
+        new_hash.as_str()
+    } else {
+        &digest_to_hex(&seg_hasher.finalize())
+    };
+    if segment != parsed_segment_hash {
         return None;
     }
 
     Some(VerifiedFileAnchor {
-        anchor_hash: digest_to_hex(&new_hasher.finalize()),
+        anchor_hash: format!("v2:{new_hash}"),
         mtime_ms,
         file_identity: identity,
     })

@@ -5,7 +5,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, FontWeight, MouseMoveEvent,
     Pixels, Window,
 };
-use quota_core::model::{CurrencyMode, DashboardViewModel, ProviderId, ProviderView};
+use quota_core::model::{CurrencyMode, DashboardViewModel, ProviderView};
 
 use crate::format::{format_money, format_tokens, format_u64_commas};
 use crate::theme::{mono_font_family, ThemePalette};
@@ -14,11 +14,9 @@ use crate::views::charts::math::{build_heatmap_grid, paint_canvas_text, HeatmapC
 const LEFT_LABEL_W: f32 = 24.0;
 const TOP_MONTH_H: f32 = 18.0;
 const CELL_GAP: f32 = 3.0;
-const CHART_HEIGHT: f32 = 136.0;
+pub const CHART_HEIGHT: f32 = 136.0;
 
 pub struct HeatmapGrid {
-    pub revision: u64,
-    pub provider: ProviderId,
     columns: Vec<Vec<Option<HeatmapCell>>>,
     max_tokens: u64,
 }
@@ -28,8 +26,6 @@ impl HeatmapGrid {
         let (columns, max_tokens) =
             build_heatmap_grid(&provider.daily, &vm.local_date, &vm.usage_history_from);
         Self {
-            revision: vm.revision,
-            provider: provider.provider,
             columns,
             max_tokens,
         }
@@ -247,8 +243,11 @@ pub fn render_daily_heatmap_chart(
         );
     }
 
-    // Bottom legend
-    let legend = div()
+    container.into_any_element()
+}
+
+pub fn render_heatmap_legend(palette: &ThemePalette) -> gpui::Div {
+    div()
         .w_full()
         .flex()
         .flex_row()
@@ -262,16 +261,7 @@ pub fn render_daily_heatmap_chart(
         .child(legend_box(palette.heatmap_low))
         .child(legend_box(palette.heatmap_mid))
         .child(legend_box(palette.heatmap_high))
-        .child("多");
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .child(container)
-        .child(legend)
-        .into_any_element()
+        .child("多")
 }
 
 fn legend_box(color: gpui::Hsla) -> gpui::Div {

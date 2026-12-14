@@ -64,7 +64,7 @@ build_binaries() {
     if [[ "$runtime_shaders" == 1 ]]; then
         set -- "$@" --features gpui/runtime_shaders
     fi
-    cargo build --locked --release --target "$target" -p quota-gpui -p quota-cli "$@"
+    cargo build --locked --release --target "$target" -p quota-gpui "$@"
 }
 
 build_edition() {
@@ -147,5 +147,7 @@ NODE
     echo "已生成 $out/$image"
 }
 
+# Full prepares ui/dist for both package checks and builds the shared CLI.
+# Build Lite separately so CLI features do not re-enable online pricing.
+build_edition full -p quota-cli
 build_edition lite --no-default-features
-build_edition full
