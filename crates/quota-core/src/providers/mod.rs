@@ -3,7 +3,9 @@ pub mod codex;
 
 pub const JSONL_HARD_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-use std::io::Read;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -116,29 +118,42 @@ fn collect_with_retry(
     Ok(output)
 }
 
-/// Metadata-preserving rewrites are checked on demand and in a rotating idle pass.
-/// At most one unchanged file per provider is read each minute by automatic scans.
+/// Only the background search for metadata-preserving rewrites is paced.
+/// Appends, pending audits and explicit verification run independently.
 #[derive(Default)]
 struct FileRecheck {
-    next_at_ms: Option<i64>,
+    last_check_ms: Option<i64>,
     cursor: usize,
 }
 
 impl FileRecheck {
-    fn select(&mut self, now_ms: i64, paths: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
-        // Reserve the rotating pass for long-lived watchers. A one-shot CLI
-        // query would otherwise hash the same first file on every invocation.
-        let deadline = self
-            .next_at_ms
-            .get_or_insert_with(|| now_ms.saturating_add(60_000));
-        if now_ms < *deadline {
+    fn select<'a>(
+        &mut self,
+        now_ms: i64,
+        paths: impl Iterator<Item = &'a PathBuf>,
+    ) -> Option<PathBuf> {
+        // A one-shot CLI query should not hash the first file on every run.
+        let last = self.last_check_ms.get_or_insert(now_ms);
+        if now_ms < *last {
+            *last = now_ms;
+        }
+        let elapsed = now_ms.saturating_sub(*last);
+        if elapsed < 60_000 {
             return None;
         }
+
         let paths: Vec<_> = paths.collect();
-        let selected = paths.get(self.cursor.checked_rem(paths.len())?)?.clone();
+        let selected = paths.get(self.cursor.checked_rem(paths.len())?)?;
+        // Spend about one minute per 8 MiB. Cap the delay so even a
+        // continuously growing file cannot stall rotation indefinitely.
+        let bytes = selected.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let minutes = bytes.div_ceil(8 * 1024 * 1024).clamp(1, 5) as i64;
+        if elapsed < minutes * 60_000 {
+            return None;
+        }
         self.cursor = self.cursor.wrapping_add(1);
-        *deadline = now_ms.saturating_add(60_000);
-        Some(selected)
+        *last = now_ms;
+        Some((*selected).clone())
     }
 }
 
@@ -150,7 +165,16 @@ struct ScanStart<S> {
     anchor: Option<String>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ScanPolicy {
+    now_ms: i64,
+    recheck: bool,
+    // Only known single-file sessions in an event-driven pass are eligible.
+    hot_append: bool,
+}
+
 struct LogFilePlan<S> {
+    policy: ScanPolicy,
     path: PathBuf,
     source_path: String,
     key: String,
@@ -165,17 +189,36 @@ impl<S: Clone + Default + DeserializeOwned> LogFilePlan<S> {
         path: PathBuf,
         meta: &std::fs::Metadata,
         checkpoint_info: fn(&S) -> (Option<&str>, Option<u64>),
-        recheck: bool,
+        mut policy: ScanPolicy,
     ) -> Result<Self> {
         let source_path = normalize_prefix_path(&path);
         let key = log_checkpoint_key(scope.provider, scope.key, &source_path);
-        let checkpoint = ledger.file_checkpoint(&key, meta.len(), file_mtime_ms(meta), recheck)?;
-        let has_history = checkpoint.is_some()
-            || ledger.has_scan_history(scope.provider, scope.key, &source_path)?;
         let identity = file_identity_for_source(&source_path, meta);
         let len = meta.len();
-        let start = match checkpoint.filter(|cp| cp.file_identity == identity) {
-            Some(cp) if cp.byte_offset == len && cp.mtime_ms == file_mtime_ms(meta) => {
+        let mtime_ms = file_mtime_ms(meta);
+        let checkpoint = ledger.file_checkpoint(
+            &key,
+            len,
+            mtime_ms,
+            (!policy.recheck).then_some(identity.as_str()),
+        )?;
+        let has_history = checkpoint.is_some()
+            || ledger.has_scan_history(scope.provider, scope.key, &source_path)?;
+        // Commit the pending marker with the parser state. A restart or
+        // ordinary full discovery must audit it even if the file went quiet.
+        // Older clients see a changed identity and rebuild conservatively.
+        let pending = checkpoint.as_ref().is_some_and(|cp| {
+            cp.file_identity.strip_prefix(PENDING_PREFIX) == Some(identity.as_str())
+        });
+        let audit = pending && !policy.hot_append;
+        let recheck = policy.recheck || audit;
+        let start = match checkpoint.filter(|cp| pending || cp.file_identity == identity) {
+            Some(cp)
+                if cp.byte_offset > len || (cp.byte_offset == len && cp.mtime_ms != mtime_ms) =>
+            {
+                Some(ScanStart::default())
+            }
+            Some(cp) if cp.byte_offset == len && !audit => {
                 if recheck && len > 0 {
                     let saved = cp
                         .parser_state_json
@@ -194,7 +237,7 @@ impl<S: Clone + Default + DeserializeOwned> LogFilePlan<S> {
                     None
                 }
             }
-            Some(cp) if cp.byte_offset < len => {
+            Some(cp) => {
                 let state = cp
                     .parser_state_json
                     .as_deref()
@@ -202,8 +245,10 @@ impl<S: Clone + Default + DeserializeOwned> LogFilePlan<S> {
                     .unwrap_or_default();
                 let (anchor, partial_len) = checkpoint_info(&state);
                 let anchor = anchor.map(str::to_owned);
-                // The post-scan pass validates this prefix and the staged suffix together.
-                if !recheck && partial_len == Some(len) && cp.mtime_ms == file_mtime_ms(meta) {
+                if partial_len.is_some_and(|previous| len <= previous) {
+                    policy.hot_append = false;
+                }
+                if !recheck && partial_len == Some(len) && cp.mtime_ms == mtime_ms {
                     None
                 } else if cp.byte_offset > 0 && anchor.is_none() {
                     Some(ScanStart::default())
@@ -216,9 +261,10 @@ impl<S: Clone + Default + DeserializeOwned> LogFilePlan<S> {
                     })
                 }
             }
-            _ => Some(ScanStart::default()),
+            None => Some(ScanStart::default()),
         };
         Ok(Self {
+            policy,
             path,
             source_path,
             key,
@@ -339,6 +385,38 @@ pub struct VerifiedFileAnchor {
     pub file_identity: String,
 }
 
+const PENDING_PREFIX: &str = "pending:";
+const CACHE_MIN_BYTES: u64 = 1024 * 1024;
+const CACHE_CAPACITY: usize = 32;
+const MAX_PREFIX_AGE_MS: i64 = 60_000;
+
+#[derive(Default)]
+struct AppendCache {
+    entries: VecDeque<CachedPrefix>,
+}
+
+struct CachedPrefix {
+    identity: String,
+    offset: u64,
+    hasher: Sha256,
+    probes: [u8; 32],
+    checked_ms: i64,
+}
+
+// Probe the head, interior and previous committed tail. Never include the
+// uncommitted partial line. Only the digest is kept alongside the SHA state.
+fn prefix_probes(file: &mut File, offset: u64) -> Option<[u8; 32]> {
+    let mut buf = [0; 4096];
+    let mut hash = Sha256::new();
+    let last = offset.checked_sub(buf.len() as u64)?;
+    for position in [0, last / 4, last / 2, last - last / 4, last] {
+        file.seek(SeekFrom::Start(position)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        hash.update(buf.as_slice());
+    }
+    Some(hash.finalize().into())
+}
+
 /// Atomically (in a single sequential pass over one open file handle) verifies after an
 /// incremental or full scan that:
 /// 1. If `start_offset > 0`, bytes `[0..start_offset]` STILL hash to `expected_old_anchor`.
@@ -354,95 +432,162 @@ pub fn verify_file_anchor_after_scan(
     end_offset: u64,
     parsed_segment_hash: &str,
 ) -> Option<VerifiedFileAnchor> {
-    if end_offset < start_offset {
-        return None;
-    }
-    if start_offset > 0 && expected_old_anchor.is_none() {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if meta.len() < end_offset {
-        return None;
-    }
-    let mtime_ms = file_mtime_ms(&meta);
-    let identity = file_identity(path, &meta);
+    AppendCache::default().verify(
+        path,
+        start_offset,
+        expected_old_anchor,
+        end_offset,
+        parsed_segment_hash,
+        ScanPolicy::default(),
+    )
+}
 
-    if end_offset == 0 {
-        let empty_seg = digest_to_hex(&Sha256::new().finalize());
-        if parsed_segment_hash != empty_seg {
+impl AppendCache {
+    fn verify(
+        &mut self,
+        path: &Path,
+        start_offset: u64,
+        expected_old_anchor: Option<&str>,
+        end_offset: u64,
+        parsed_segment_hash: &str,
+        policy: ScanPolicy,
+    ) -> Option<VerifiedFileAnchor> {
+        if end_offset < start_offset {
             return None;
         }
-        return Some(VerifiedFileAnchor {
-            anchor_hash: String::new(),
-            mtime_ms,
-            file_identity: identity,
-        });
-    }
+        if start_offset > 0 && expected_old_anchor.is_none() {
+            return None;
+        }
+        let mut file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.len() < end_offset {
+            return None;
+        }
+        let mtime_ms = file_mtime_ms(&meta);
+        let identity = file_identity(path, &meta);
 
-    let mut new_hasher = Sha256::new();
-    // v2 hashes the bytes alone. Finalize a clone at the old boundary, then
-    // continue the same SHA state. Legacy anchors include a length prefix.
+        if end_offset == 0 {
+            let empty_seg = digest_to_hex(&Sha256::new().finalize());
+            if parsed_segment_hash != empty_seg {
+                return None;
+            }
+            return Some(VerifiedFileAnchor {
+                anchor_hash: String::new(),
+                mtime_ms,
+                file_identity: identity,
+            });
+        }
 
-    let mut buf = [0u8; 64 * 1024];
+        // Never trust a cache entry by path alone. A rolled-back transaction
+        // or a different writer may have changed the durable cursor.
+        let cached = self
+            .entries
+            .iter()
+            .position(|entry| entry.identity == identity)
+            .and_then(|index| self.entries.remove(index))
+            .filter(|entry| {
+                policy.hot_append
+                    && !policy.recheck
+                    && entry.offset == start_offset
+                    && meta.len() > start_offset
+                    && (0..MAX_PREFIX_AGE_MS)
+                        .contains(&policy.now_ms.saturating_sub(entry.checked_ms))
+                    && expected_old_anchor.is_some_and(|anchor| anchor.starts_with("v2:"))
+            });
+        let pending = cached.is_some();
+        let mut checked_ms = policy.now_ms;
+        let mut new_hasher = if let Some(entry) = cached {
+            if prefix_probes(&mut file, start_offset)? != entry.probes {
+                return None;
+            }
+            // The last probe ends exactly at the start of the new segment.
+            checked_ms = entry.checked_ms;
+            entry.hasher
+        } else {
+            Sha256::new()
+        };
+        // v2 hashes the bytes alone. Finalize a clone at the old boundary, then
+        // continue the same SHA state. Legacy anchors include a length prefix.
 
-    // Phase 1: verify unchanged prefix `[0..start_offset]`
-    if start_offset > 0 {
-        let expected = expected_old_anchor?;
-        let mut legacy = (!expected.starts_with("v2:")).then(|| {
-            let mut hash = Sha256::new();
-            hash.update(start_offset.to_le_bytes());
-            hash
-        });
-        let mut remaining = start_offset;
+        let mut buf = [0u8; 64 * 1024];
+
+        // Phase 1: match the checkpoint's digest, using either a fresh read
+        // or the probed in-process SHA state for `[0..start_offset]`
+        if start_offset > 0 {
+            let expected = expected_old_anchor?;
+            let mut legacy = (!expected.starts_with("v2:")).then(|| {
+                let mut hash = Sha256::new();
+                hash.update(start_offset.to_le_bytes());
+                hash
+            });
+            let mut remaining = if pending { 0 } else { start_offset };
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                let n = file.read(&mut buf[..to_read]).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                if let Some(hash) = &mut legacy {
+                    hash.update(&buf[..n]);
+                }
+                new_hasher.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+            let old = legacy.unwrap_or_else(|| new_hasher.clone());
+            if digest_to_hex(&old.finalize()) != expected.strip_prefix("v2:").unwrap_or(expected) {
+                return None;
+            }
+        }
+
+        // Phase 2: verify exact scanned segment `[start_offset..end_offset]`
+        let mut seg_hasher = Sha256::new();
+        let mut remaining = end_offset - start_offset;
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
             let n = file.read(&mut buf[..to_read]).ok()?;
             if n == 0 {
                 return None;
             }
-            if let Some(hash) = &mut legacy {
-                hash.update(&buf[..n]);
+            if start_offset != 0 {
+                seg_hasher.update(&buf[..n]);
             }
             new_hasher.update(&buf[..n]);
             remaining -= n as u64;
         }
-        let old = legacy.unwrap_or_else(|| new_hasher.clone());
-        if digest_to_hex(&old.finalize()) != expected.strip_prefix("v2:").unwrap_or(expected) {
+        let new_hash = digest_to_hex(&new_hasher.clone().finalize());
+        let segment = if start_offset == 0 {
+            new_hash.as_str()
+        } else {
+            &digest_to_hex(&seg_hasher.finalize())
+        };
+        if segment != parsed_segment_hash {
             return None;
         }
-    }
 
-    // Phase 2: verify exact scanned segment `[start_offset..end_offset]`
-    let mut seg_hasher = Sha256::new();
-    let mut remaining = end_offset - start_offset;
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        let n = file.read(&mut buf[..to_read]).ok()?;
-        if n == 0 {
-            return None;
+        if end_offset >= CACHE_MIN_BYTES && policy.now_ms != 0 {
+            if let Some(probes) = prefix_probes(&mut file, end_offset) {
+                if self.entries.len() == CACHE_CAPACITY {
+                    self.entries.pop_front();
+                }
+                self.entries.push_back(CachedPrefix {
+                    identity: identity.clone(),
+                    offset: end_offset,
+                    hasher: new_hasher,
+                    probes,
+                    checked_ms,
+                });
+            }
         }
-        if start_offset != 0 {
-            seg_hasher.update(&buf[..n]);
-        }
-        new_hasher.update(&buf[..n]);
-        remaining -= n as u64;
+        Some(VerifiedFileAnchor {
+            anchor_hash: format!("v2:{new_hash}"),
+            mtime_ms,
+            file_identity: if pending {
+                format!("{PENDING_PREFIX}{identity}")
+            } else {
+                identity
+            },
+        })
     }
-    let new_hash = digest_to_hex(&new_hasher.finalize());
-    let segment = if start_offset == 0 {
-        new_hash.as_str()
-    } else {
-        &digest_to_hex(&seg_hasher.finalize())
-    };
-    if segment != parsed_segment_hash {
-        return None;
-    }
-
-    Some(VerifiedFileAnchor {
-        anchor_hash: format!("v2:{new_hash}"),
-        mtime_ms,
-        file_identity: identity,
-    })
 }
 
 fn lexical_clean(path: &Path) -> PathBuf {

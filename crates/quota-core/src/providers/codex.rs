@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 
 use super::{
     collect_with_retry, digest_to_hex, file_identity, file_mtime_ms, normalize_prefix_path,
-    normalize_scope_path, sha256_hex, verify_file_anchor_after_scan, FileRecheck, LogFilePlan,
-    ProviderScanOutput, QuotaProvider, ScanBatch,
+    normalize_scope_path, sha256_hex, AppendCache, FileRecheck, LogFilePlan, ProviderScanOutput,
+    QuotaProvider, ScanBatch, ScanPolicy,
 };
 use crate::config::CodexConfig;
 use crate::ledger::{Ledger, ScanScope};
@@ -2113,6 +2113,7 @@ pub struct CodexProvider {
     codex_home: PathBuf,
     scope: String,
     file_recheck: FileRecheck,
+    append_cache: AppendCache,
     // Only single-file groups can be scanned without rediscovering siblings.
     single_rollouts: HashSet<PathBuf>,
     discovery_ready: bool,
@@ -2136,6 +2137,7 @@ impl CodexProvider {
             codex_home,
             scope,
             file_recheck: FileRecheck::default(),
+            append_cache: AppendCache::default(),
             single_rollouts: HashSet::new(),
             discovery_ready: false,
             deferred_logs_ms: None,
@@ -2164,10 +2166,17 @@ impl QuotaProvider for CodexProvider {
     }
 
     fn watch_paths(&self) -> Vec<PathBuf> {
+        // Watch the DB parent non-recursively via its exact inputs. Watching
+        // the whole home recursively also picked up caches, tool output and
+        // unrelated SQLite traffic, causing unnecessary discovery passes.
+        let db = self.codex_home.join("logs_2.sqlite");
         vec![
-            self.codex_home.clone(),
             self.codex_home.join("sessions"),
             self.codex_home.join("archived_sessions"),
+            sidecar(&db, "-wal"),
+            sidecar(&db, "-shm"),
+            sidecar(&db, "-journal"),
+            db,
         ]
     }
 
@@ -2278,8 +2287,7 @@ impl CodexProvider {
         let mut groups: Vec<_> = groups.into_values().collect();
         groups.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
         let recheck_path = if changed_files.is_none() {
-            self.file_recheck
-                .select(now_ms, groups.iter().flatten().cloned())
+            self.file_recheck.select(now_ms, groups.iter().flatten())
         } else {
             None
         };
@@ -2302,7 +2310,11 @@ impl CodexProvider {
                             |state: &CodexParserState| {
                                 (state.anchor_hash.as_deref(), state.partial_len)
                             },
-                            recheck,
+                            ScanPolicy {
+                                now_ms,
+                                recheck,
+                                hot_append: !recheck && changed_files.is_some() && single,
+                            },
                         )?);
                     }
                     Ok(_) => group_complete = false,
@@ -2369,12 +2381,13 @@ impl CodexProvider {
                         retry = true;
                         break;
                     }
-                    let Some(verified) = verify_file_anchor_after_scan(
+                    let Some(verified) = self.append_cache.verify(
                         &plan.path,
                         start.offset,
                         start.anchor.as_deref(),
                         res.end_offset,
                         &res.segment_hash,
+                        plan.policy,
                     ) else {
                         if attempt == 0 {
                             retry = true;

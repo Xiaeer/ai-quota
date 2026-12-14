@@ -204,7 +204,7 @@ impl Ledger {
     }
 
     pub fn get_checkpoint(&self, key: &str) -> Result<Option<ScanCheckpoint>> {
-        self.file_checkpoint(key, 0, 0, true)
+        self.file_checkpoint(key, 0, 0, None)
     }
 
     pub(crate) fn file_checkpoint(
@@ -212,15 +212,18 @@ impl Ledger {
         key: &str,
         len: u64,
         mtime_ms: i64,
-        require_state: bool,
+        skip_state_for_identity: Option<&str>,
     ) -> Result<Option<ScanCheckpoint>> {
-        self.conn.prepare_cached(
+        self.conn
+            .prepare_cached(
                 "SELECT key, provider, file_identity, mtime_ms, byte_offset, line_number,
-                       CASE WHEN ?2 OR byte_offset != ?3 OR mtime_ms != ?4 THEN parser_state_json END,
+                       CASE WHEN file_identity IS NOT ?2 OR byte_offset != ?3 OR mtime_ms != ?4
+                            THEN parser_state_json END,
                        updated_at_ms
                 FROM scan_checkpoints WHERE key = ?1",
-            )?.query_row(
-                params![key, require_state, len as i64, mtime_ms],
+            )?
+            .query_row(
+                params![key, skip_state_for_identity, len as i64, mtime_ms],
                 |row| {
                     let prov_str: String = row.get(1)?;
                     let provider =

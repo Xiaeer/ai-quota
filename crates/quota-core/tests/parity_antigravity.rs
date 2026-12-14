@@ -107,6 +107,66 @@ fn antigravity_incremental_scan_dedups_chunks_and_captures_tps_across_appends() 
 }
 
 #[test]
+fn pending_transcript_audit_preserves_partial_lines_and_timing() {
+    use std::io::Write;
+
+    let dir = tempdir().unwrap();
+    let logs = dir.path().join("conversation/.system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let path = logs.join("transcript.jsonl");
+    let pad = format!(
+        "{{\"step_index\":0,\"type\":\"GENERIC\",\"content\":\"{}\"}}\n",
+        "x".repeat(1024)
+    );
+    let first = r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-26T05:12:35Z","model":"gemini-4-neon","input_tokens":1000,"output_tokens":100}"#;
+    fs::write(&path, pad.repeat(1024) + first + "\n").unwrap();
+    let mut provider = AntigravityProvider::with_roots(
+        vec![AntigravityRoot {
+            source: "cli".into(),
+            path: dir.path().to_owned(),
+        }],
+        dir.path().join("live.json"),
+        dir.path().join("settings.json"),
+    );
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    let now = Utc::now().timestamp_millis();
+    provider.collect_incremental(&mut ledger, now).unwrap();
+    let source = normalize_prefix_path(&path);
+    let key = format!("agy:{}:{}", provider.scope_key(), source);
+    let changed = [std::path::PathBuf::from(source)];
+    File::options()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(br#"{"step_index":2,"type":"GENERIC","#)
+        .unwrap();
+    provider
+        .collect_changed(&mut ledger, now + 5000, &changed)
+        .unwrap();
+    let pending = ledger.get_checkpoint(&key).unwrap().unwrap();
+    assert!(pending.file_identity.starts_with("pending:"));
+    provider
+        .verify_and_collect(&mut ledger, now + 6000)
+        .unwrap();
+    let checked = ledger.get_checkpoint(&key).unwrap().unwrap();
+    assert!(!checked.file_identity.starts_with("pending:"));
+    assert_eq!(pending.byte_offset, checked.byte_offset);
+    assert_eq!(pending.parser_state_json, checked.parser_state_json);
+    File::options()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"\"created_at\":\"2026-11-26T05:12:45Z\"}\n")
+        .unwrap();
+    provider
+        .collect_changed(&mut ledger, now + 10000, &changed)
+        .unwrap();
+    let events = ledger.load_usage_events(None, None).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].output_duration_ms, Some(10000.0));
+}
+
+#[test]
 fn oversized_partial_record_is_skipped_after_its_newline_without_losing_the_next_record() {
     use quota_core::providers::JSONL_HARD_LINE_BYTES;
     use std::io::Write;

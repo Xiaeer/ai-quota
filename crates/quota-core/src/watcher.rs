@@ -1153,6 +1153,53 @@ mod tests {
     use super::*;
     use crate::pricing::{apply_fetched_pricing_toml, build_pricing_diff_report_with_existing};
 
+    #[test]
+    fn unrelated_codex_and_live_directory_changes_do_not_schedule_a_sweep() {
+        use notify::event::{CreateKind, ModifyKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        let live = dir.path().join("gemini/agy-quota-live.json");
+        let mut config = AppConfig::default();
+        config.codex.codex_home = Some(home.clone());
+        config.antigravity.live_file = Some(live.clone());
+        let engine = QuotaEngine::new(
+            config,
+            dir.path().join("config.toml"),
+            dir.path().join("pricing.toml"),
+            Ledger::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        let schedule = WatchSchedule::from_engine(&engine);
+        let mut changes = PendingPaths::default();
+        for path in [
+            home.join("state.sqlite-wal"),
+            home.join("tmp/output"),
+            live.with_file_name("other.json"),
+        ] {
+            let event = Event::new(notify::EventKind::Create(CreateKind::File)).add_path(path);
+            assert!(!schedule.record(&event, &mut changes));
+        }
+        for path in [
+            home.join("sessions/a.jsonl"),
+            home.join("archived_sessions/b.jsonl"),
+            home.join("logs_2.sqlite"),
+            home.join("logs_2.sqlite-wal"),
+            home.join("logs_2.sqlite-shm"),
+            home.join("logs_2.sqlite-journal"),
+            live,
+        ] {
+            let event = Event::new(notify::EventKind::Modify(ModifyKind::Any)).add_path(path);
+            assert!(schedule.record(&event, &mut changes));
+        }
+        assert!(!changes.full);
+        assert_eq!(changes.paths.len(), 7);
+        let created = Event::new(notify::EventKind::Create(CreateKind::Folder))
+            .add_path(home.join("sessions"));
+        assert!(schedule.record(&created, &mut changes));
+        assert!(changes.full);
+    }
+
     #[tokio::test]
     async fn native_snapshots_share_data_and_reuse_unchanged_publications() {
         let dir = tempfile::tempdir().unwrap();

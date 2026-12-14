@@ -16,8 +16,8 @@ use unicode_width::UnicodeWidthChar;
 
 use super::{
     collect_with_retry, digest_to_hex, file_mtime_ms, normalize_prefix_path, normalize_scope_path,
-    sha256_hex, verify_file_anchor_after_scan, FileRecheck, LogFilePlan, ProviderScanOutput,
-    QuotaProvider, ScanBatch, JSONL_HARD_LINE_BYTES,
+    sha256_hex, AppendCache, FileRecheck, LogFilePlan, ProviderScanOutput, QuotaProvider,
+    ScanBatch, ScanPolicy, JSONL_HARD_LINE_BYTES,
 };
 use crate::config::{write_string_atomic, write_string_atomic_with_retry, AntigravityConfig};
 use crate::ledger::{Ledger, ScanScope};
@@ -767,6 +767,7 @@ pub struct AntigravityProvider {
     settings_path: PathBuf,
     scope: String,
     file_recheck: FileRecheck,
+    append_cache: AppendCache,
     last_live_mtime_ms: i64,
     settings_state: Option<AgyStatuslineState>,
     discovery_ready: bool,
@@ -825,6 +826,7 @@ impl AntigravityProvider {
             settings_path,
             scope,
             file_recheck: FileRecheck::default(),
+            append_cache: AppendCache::default(),
             last_live_mtime_ms: 0,
             settings_state: None,
             discovery_ready: false,
@@ -851,9 +853,7 @@ impl QuotaProvider for AntigravityProvider {
 
     fn watch_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = self.roots.iter().map(|r| r.path.clone()).collect();
-        if let Some(parent) = self.live_file.parent() {
-            paths.push(parent.to_path_buf());
-        }
+        paths.push(self.live_file.clone());
         paths.push(self.settings_path.clone());
         paths
     }
@@ -958,12 +958,13 @@ impl AntigravityProvider {
             groups
                 .values()
                 .flatten()
-                .flat_map(|job| job.log_files.iter().cloned()),
+                .flat_map(|job| job.log_files.iter()),
         );
 
         for (conversation_id, jobs) in groups {
             let mut group_complete = discovery_complete && jobs.iter().all(|job| job.complete);
             let mut plans = Vec::new();
+            let single = jobs.len() == 1 && jobs[0].log_files.len() == 1;
             let files = jobs.into_iter().flat_map(|job| {
                 job.log_files
                     .into_iter()
@@ -982,7 +983,15 @@ impl AntigravityProvider {
                             |state: &AgyFileState| {
                                 (state.anchor_hash.as_deref(), state.partial_len)
                             },
-                            recheck,
+                            ScanPolicy {
+                                now_ms,
+                                recheck,
+                                hot_append: !recheck
+                                    && changed.is_some()
+                                    && single
+                                    && self.discovery_ready
+                                    && group_complete,
+                            },
                         )?;
                         plans.push((plan, source));
                     }
@@ -1041,12 +1050,13 @@ impl AntigravityProvider {
                     if let Some(hook) = self.post_scan_hook.as_mut() {
                         hook(&plan.path);
                     }
-                    let Some(verified) = verify_file_anchor_after_scan(
+                    let Some(verified) = self.append_cache.verify(
                         &plan.path,
                         start.offset,
                         start.anchor.as_deref(),
                         scanned.end_offset,
                         &scanned.segment_hash,
+                        plan.policy,
                     ) else {
                         if attempt == 0 {
                             retry = true;

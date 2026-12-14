@@ -5832,7 +5832,7 @@ dependencies = [
 
 [[package]]
 name = "quota-cli"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "anyhow",
  "clap",
@@ -5844,7 +5844,7 @@ dependencies = [
 
 [[package]]
 name = "quota-core"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5867,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "quota-desktop"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "anyhow",
  "axum",
@@ -5896,7 +5896,7 @@ dependencies = [
 
 [[package]]
 name = "quota-gpui"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "anyhow",
  "axum",

@@ -99,6 +99,120 @@ fn partial_rollout_sleeps_until_completed_and_replays_late_duplicate_ordinals() 
 }
 
 #[test]
+fn hot_append_rechecks_the_entire_prefix_after_quiet_or_restart() {
+    use quota_core::providers::{file_anchor_hash, normalize_prefix_path};
+
+    // The changed record sits between the head and quarter probes. Losing
+    // the in-memory hash must never make that historical edit permanent.
+    for restart in [false, true] {
+        let tmp = tempdir().unwrap();
+        let path = rollout(tmp.path());
+        let ledger_path = tmp.path().join("ledger.sqlite");
+        let mut ledger = Ledger::open(&ledger_path).unwrap();
+        let mut provider = CodexProvider::with_home(tmp.path().to_owned());
+        let when = "2026-12-01T09:00:00Z";
+        let now = ts(when);
+        let pad = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1012));
+        let content = pad.repeat(128) + &codex_event(when, 100) + &pad.repeat(1024);
+        fs::write(&path, &content).unwrap();
+        provider.collect_incremental(&mut ledger, now).unwrap();
+        let source = normalize_prefix_path(&path);
+        let key = format!("cdx:{}:{source}", provider.scope_key());
+        let changed = [std::path::PathBuf::from(source)];
+        let rewritten = content.replace(&codex_event(when, 100), &codex_event(when, 900))
+            + &codex_event_with_total("2026-12-01T09:00:05Z", 100, 1000);
+        fs::write(&path, &rewritten).unwrap();
+        let append = provider
+            .collect_changed(&mut ledger, now + 5000, &changed)
+            .unwrap();
+        assert_eq!(append.events.len(), 1);
+        assert!(ledger
+            .get_checkpoint(&key)
+            .unwrap()
+            .unwrap()
+            .file_identity
+            .starts_with("pending:"));
+        if restart {
+            drop(ledger);
+            ledger = Ledger::open(&ledger_path).unwrap();
+            provider = CodexProvider::with_home(tmp.path().to_owned());
+        }
+        provider
+            .collect_automatic(&mut ledger, now + 30_000)
+            .unwrap();
+        let events = ledger.load_usage_events(None, None).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].uncached_input_tokens, 900);
+        let cp = ledger.get_checkpoint(&key).unwrap().unwrap();
+        assert!(!cp.file_identity.starts_with("pending:"));
+        let state: serde_json::Value =
+            serde_json::from_str(&cp.parser_state_json.unwrap()).unwrap();
+        assert_eq!(
+            state["anchor_hash"],
+            file_anchor_hash(&path, cp.byte_offset).unwrap()
+        );
+        assert!(
+            !provider
+                .collect_automatic(&mut ledger, now + 31_000)
+                .unwrap()
+                .changed
+        );
+    }
+}
+
+#[test]
+fn hot_appends_use_the_old_tail_and_bound_the_time_to_a_strict_check() {
+    use quota_core::providers::{file_anchor_hash, normalize_prefix_path};
+    let tmp = tempdir().unwrap();
+    let path = rollout(tmp.path());
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    let mut provider = CodexProvider::with_home(tmp.path().to_owned());
+    let when = "2026-12-01T09:00:00Z";
+    let now = ts(when);
+    let pad = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1012)).repeat(1024);
+    let mut content = pad.clone() + &codex_event(when, 100);
+    fs::write(&path, &content).unwrap();
+    provider.collect_automatic(&mut ledger, now).unwrap();
+    let source = normalize_prefix_path(&path);
+    let key = format!("cdx:{}:{source}", provider.scope_key());
+    let changed = [std::path::PathBuf::from(source)];
+    content = pad + &codex_event(when, 900) + &codex_event_with_total(when, 100, 1000);
+    fs::write(&path, &content).unwrap();
+    provider
+        .collect_changed(&mut ledger, now + 1000, &changed)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .load_usage_events(None, None)
+            .unwrap()
+            .iter()
+            .map(|event| event.uncached_input_tokens)
+            .sum::<u64>(),
+        1000
+    );
+    for (delta, total, pending) in [
+        (5000, 1100, true),
+        (60_999, 1200, true),
+        (61_000, 1300, false),
+    ] {
+        content.push_str(&codex_event_with_total(when, 100, total));
+        fs::write(&path, &content).unwrap();
+        let out = provider
+            .collect_changed(&mut ledger, now + delta, &changed)
+            .unwrap();
+        assert_eq!(out.events.len(), 1);
+        let cp = ledger.get_checkpoint(&key).unwrap().unwrap();
+        assert_eq!(cp.file_identity.starts_with("pending:"), pending);
+        let state: serde_json::Value =
+            serde_json::from_str(&cp.parser_state_json.unwrap()).unwrap();
+        assert_eq!(
+            state["anchor_hash"],
+            file_anchor_hash(&path, cp.byte_offset).unwrap()
+        );
+    }
+}
+
+#[test]
 fn changed_rollouts_skip_history_and_discover_unknown_files() {
     let tmp = tempdir().unwrap();
     let first = rollout(tmp.path());
@@ -232,6 +346,54 @@ fn retention_preserves_removed_logs_in_other_scopes_in_either_start_order() {
             1
         );
     }
+}
+
+#[test]
+fn large_quiet_files_are_paced_but_explicit_verification_is_immediate() {
+    let dir = tempdir().unwrap();
+    let path = rollout(dir.path());
+    let now = ts("2026-12-01T09:00:00Z");
+    let when = "2026-11-30T09:00:00Z";
+    let padding = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1012)).repeat(8192);
+    let write =
+        |tokens| fs::write(&path, format!("{padding}{}", codex_event(when, tokens))).unwrap();
+    write(100);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let rewrite = |tokens| {
+        write(tokens);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    let mut provider = CodexProvider::with_home(dir.path().into());
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    provider.collect_automatic(&mut ledger, now).unwrap();
+    rewrite(200);
+    assert!(
+        !provider
+            .collect_automatic(&mut ledger, now + 60_000)
+            .unwrap()
+            .changed
+    );
+    assert!(
+        provider
+            .collect_automatic(&mut ledger, now + 120_000)
+            .unwrap()
+            .changed
+    );
+    rewrite(300);
+    assert!(
+        provider
+            .verify_and_collect(&mut ledger, now + 121_000)
+            .unwrap()
+            .changed
+    );
+    let events = ledger.load_usage_events(None, None).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].uncached_input_tokens, 300);
 }
 
 #[test]
@@ -508,6 +670,8 @@ fn measure_large_append_projection_and_config_io() {
     assert_eq!(output.events.len(), 1);
     let scopes = HashMap::from([(ProviderId::Codex, engine.codex_provider.scope_key())]);
     let pricing = PricingCatalog::builtin_only();
+    #[cfg(windows)]
+    let before = process_read_bytes();
     let start = Instant::now();
     let (dashboard, _) = build_dashboard_scoped(
         &mut engine.ledger,
@@ -520,6 +684,8 @@ fn measure_large_append_projection_and_config_io() {
     )
     .unwrap();
     let projection = start.elapsed();
+    #[cfg(windows)]
+    println!("projection_read_bytes={}", process_read_bytes() - before);
     assert_eq!(
         dashboard
             .providers
@@ -539,4 +705,120 @@ fn measure_large_append_projection_and_config_io() {
     let loaded = start.elapsed();
     assert_eq!(restored, engine.config);
     println!("prefix_bytes={baseline_bytes} append={append:?} projection={projection:?} config_save={saved:?} config_load={loaded:?}");
+}
+
+#[cfg(windows)]
+fn process_read_bytes() -> u64 {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
+    };
+    let mut counters = std::mem::MaybeUninit::<IO_COUNTERS>::uninit();
+    // SAFETY: the current process pseudo-handle is valid and success initializes IO_COUNTERS.
+    unsafe {
+        assert_ne!(
+            GetProcessIoCounters(GetCurrentProcess(), counters.as_mut_ptr()),
+            0
+        );
+        counters.assume_init().ReadTransferCount
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Run alone with --ignored --exact --nocapture to measure process I/O."]
+fn measure_watcher_reads() {
+    use quota_core::providers::normalize_prefix_path;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    // Isolate the two sources from each other and from ledger page reads.
+    let temp = tempdir().unwrap();
+    let first = rollout(temp.path());
+    let second =
+        first.with_file_name("rollout-2026-11-30-aaaaaaaa-2222-3333-4444-555555555555.jsonl");
+    let paths = [first, second];
+    let when = "2026-12-01T09:00:00Z";
+    let now = ts(when);
+    let padding = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1012)).repeat(1024);
+    assert_eq!(padding.len(), 1024 * 1024);
+    for (path, size) in paths.iter().zip([56, 24]) {
+        let mut file = fs::File::create(path).unwrap();
+        for _ in 0..size {
+            file.write_all(padding.as_bytes()).unwrap();
+        }
+        file.write_all(codex_event(when, 100).as_bytes()).unwrap();
+    }
+    let paths = paths.map(|path| PathBuf::from(normalize_prefix_path(&path)));
+    let mut provider = CodexProvider::with_home(temp.path().into());
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    assert_eq!(
+        provider
+            .collect_incremental(&mut ledger, now)
+            .unwrap()
+            .events
+            .len(),
+        2
+    );
+    let before = process_read_bytes();
+    let start = Instant::now();
+    for step in 1..=18 {
+        let at = now + step * 5000;
+        let timestamp = chrono::DateTime::from_timestamp_millis(at)
+            .unwrap()
+            .to_rfc3339();
+        let event = codex_event_with_total(&timestamp, 100, (step as u64 + 1) * 100);
+        for path in &paths {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(event.as_bytes())
+                .unwrap();
+        }
+        let output = if step % 6 == 0 {
+            provider.collect_automatic(&mut ledger, at)
+        } else {
+            provider.collect_changed(&mut ledger, at, &paths)
+        }
+        .unwrap();
+        assert_eq!(output.events.len(), 2);
+    }
+    println!(
+        "rollout_read_bytes={} elapsed={:?}",
+        process_read_bytes() - before,
+        start.elapsed()
+    );
+
+    let logs = tempdir().unwrap();
+    let writer = rusqlite::Connection::open(logs.path().join("logs_2.sqlite")).unwrap();
+    writer.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT);
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<6000)
+         INSERT INTO logs SELECT i, 0, 0, 't1', 'other', printf('%03000d', i) FROM n;"
+    ).unwrap();
+    let mut provider = CodexProvider::with_home(logs.path().into());
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    let before = process_read_bytes();
+    let cold = provider.collect_incremental(&mut ledger, now).unwrap();
+    assert!(
+        cold.diagnostics.warnings.is_empty(),
+        "{:?}",
+        cold.diagnostics.warnings
+    );
+    println!("cold_log_read_bytes={}", process_read_bytes() - before);
+    let before = process_read_bytes();
+    for step in 1..=18 {
+        let at = now + step * 5000;
+        writer.execute("INSERT INTO logs (ts, ts_nanos, thread_id, target, feedback_log_body) VALUES (?1, 0, 't1', 'other', 'new')", [at/1000]).unwrap();
+        let out = provider.collect_automatic(&mut ledger, at).unwrap();
+        assert!(
+            out.diagnostics.warnings.is_empty(),
+            "{:?}",
+            out.diagnostics.warnings
+        );
+    }
+    println!("log_read_bytes={}", process_read_bytes() - before);
 }

@@ -29,7 +29,10 @@ impl Input {
     fn new(file: File) -> Result<Self> {
         Ok(Self {
             length: file.metadata()?.len().try_into()?,
-            file: BufReader::with_capacity(64 * 1024, file),
+            // A page-sized read bypasses BufReader. Larger read-ahead can
+            // fetch the same pages repeatedly on index probes and reverse
+            // scans, especially when WAL frames are not contiguous.
+            file: BufReader::with_capacity(4096, file),
             position: 0,
         })
     }
