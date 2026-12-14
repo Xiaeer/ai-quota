@@ -1,0 +1,68 @@
+name: macOS native desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: Run the desktop launch check (requires Metal and a graphical session)
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [feature/macos]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Check the native toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc -Vv
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun --sdk macosx metal --version
+          fi
+      - run: npm --prefix ui ci
+      - name: Test core, CLI and full desktop
+        run: cargo test --locked -p quota-core -p quota-cli -p quota-gpui
+      - name: Test the lite desktop
+        run: cargo test --locked -p quota-gpui --no-default-features
+      - name: Package and verify both editions
+        env:
+          AI_QUOTA_SMOKE: ${{ inputs.smoke && '1' || '0' }}
+        run: bash scripts/package-macos.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ai-quota-${{ matrix.runner }}
+          path: target/public-macos/*/*.dmg
+          if-no-files-found: error
+          retention-days: 7

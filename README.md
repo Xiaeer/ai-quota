@@ -5,11 +5,12 @@
 <h1 align="center">AI Quota</h1>
 
 <p align="center">
-  在 Windows 桌面随时查看 <strong>Codex</strong> 和 <strong>Antigravity</strong>（agy）的剩余额度、重置时间和 Token 用量。
+  在桌面随时查看 <strong>Codex</strong> 和 <strong>Antigravity</strong>（agy）的剩余额度、重置时间和 Token 用量。
 </p>
 
 <p align="center">
   <a href="https://github.com/Xiaeer/ai-quota/releases">下载 Windows x64 安装包</a> ·
+  <a href="docs/macos.md">macOS 构建预览</a> ·
   <a href="#quick-start">快速上手</a> ·
   <a href="#cli">命令行</a> ·
   <a href="#build">从源码打包</a> ·
@@ -24,7 +25,7 @@
 
 <a name="quick-start"></a>
 
-## 快速上手
+## Windows 快速上手
 
 ### 1. 选择安装版本
 
@@ -213,7 +214,9 @@ outputPerM = 24.0
 
 ## 从源码打包
 
-当前发布脚本面向 **Windows x64**。构建需要 Rust MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK、Node.js 22、NSIS 3 和 7-Zip。在仓库根目录打开 PowerShell。
+### Windows x64
+
+构建需要 Rust MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK、Node.js 22、NSIS 3 和 7-Zip。在仓库根目录打开 PowerShell。
 
 ```powershell
 # 首次构建或前端依赖变更后执行
@@ -227,13 +230,24 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-window
 
 [打包脚本](scripts/package-windows.ps1)从 Cargo 读取版本号，检查运行依赖并解包核对两份桌面程序及 CLI。脚本会从 PATH 或默认安装目录查找 NSIS 和 7-Zip，也支持复用 Tauri 已下载的 NSIS。
 
+### macOS 原生版（预览）
+
+在 macOS 13 及以上的 Mac 上安装完整 Xcode、Metal 工具链、Rust stable 和 Node.js 22，然后在仓库根目录运行以下命令。
+
+```bash
+npm --prefix ui ci
+bash scripts/package-macos.sh
+```
+
+脚本按当前 Mac 的架构分别生成轻量版和完整版 DMG，输出到 `target/public-macos/`。预览版仍需 Mac 实机验证。安装、签名、CLI 路径和验收步骤见 [macOS 构建指南](docs/macos.md)。
+
 <details>
 <summary>开发运行、测试与项目结构</summary>
 
 | 目录 | 职责 |
 | --- | --- |
 | [quota-core](crates/quota-core) | 日志采集、SQLite 账本、额度预测和定价 |
-| [quota-gpui](crates/quota-gpui) | Windows 原生胶囊、快查、主面板、托盘和热键 |
+| [quota-gpui](crates/quota-gpui) | 原生胶囊、快查、主面板、托盘或菜单栏、热键及平台适配 |
 | [quota-cli](crates/quota-cli) | 命令行查询和 Antigravity `statusLine` |
 | [ui](ui) | React 19 和 Tailwind CSS 4 编写的只读 WebUI |
 
