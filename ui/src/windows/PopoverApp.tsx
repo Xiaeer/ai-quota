@@ -335,8 +335,10 @@ function ProviderCard({ provider, currency, now }: { provider: ProviderView; cur
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-2">
-        <QuotaCard title="5 小时额度" card={provider.fiveHourQuota} now={now} showForecast />
+      <div className={provider.weeklyQuotaOnly ? "grid grid-cols-1" : "grid grid-cols-2 gap-2"}>
+        {!provider.weeklyQuotaOnly && (
+          <QuotaCard title="5 小时额度" card={provider.fiveHourQuota} now={now} showForecast />
+        )}
         <QuotaCard title="周额度" card={provider.weeklyQuota} now={now} showForecast />
       </div>
 

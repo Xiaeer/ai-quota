@@ -110,6 +110,80 @@ fn forecast_burn_rate_and_throttle_detection_work_end_to_end() {
 }
 
 #[test]
+fn codex_weekly_only_plan_does_not_reuse_previous_five_hour_quota() {
+    let now = ts("2026-12-14T07:05:00Z");
+    let mut ledger = Ledger::open_in_memory().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.antigravity.enabled = false;
+    let pricing = PricingCatalog::builtin_only();
+    let weekly = |id: &str, plan: &str, at: i64| QuotaSnapshot {
+        id: id.into(),
+        provider: ProviderId::Codex,
+        bucket_id: "codex".into(),
+        bucket_label: None,
+        bucket_kind: QuotaBucketKind::Account,
+        source_kind: QuotaSourceKind::Rollout,
+        is_account_primary: false,
+        plan_tier: Some(plan.into()),
+        window_kind: WindowKind::Weekly,
+        window_duration_mins: Some(10_080),
+        used_percent: Some(0.0),
+        reset_at_ms: Some(at + WEEKLY_MS),
+        disabled: false,
+        observed_at_ms: at,
+        source_path: None,
+    };
+    let five_hour = |id: &str, at: i64, used: f64| QuotaSnapshot {
+        window_kind: WindowKind::FiveHour,
+        window_duration_mins: Some(300),
+        used_percent: Some(used),
+        reset_at_ms: Some(at + 3_600_000),
+        ..weekly(id, "plus", at)
+    };
+    // Leave the old Plus limit live and nearly depleted so a stale selection
+    // would also change the pill and fire a spurious alert.
+    ledger
+        .upsert_quota_snapshots(&[
+            five_hour("old-plus", now - 60_000, 99.0),
+            weekly("pro-week", "prolite", now),
+            QuotaSnapshot {
+                plan_tier: Some("prolite".into()),
+                used_percent: None,
+                ..five_hour("empty-five", now + 30_000, 0.0)
+            },
+            weekly("back-to-plus", "plus", now + 60_000),
+            five_hour("new-plus", now + 120_000, 20.0),
+        ])
+        .unwrap();
+    let mut project =
+        |at| build_dashboard(&mut ledger, &pricing, &cfg, &HashMap::new(), 1, at).unwrap();
+    let (vm, pill) = project(now);
+    let codex = &vm.providers[1];
+    assert_eq!(codex.plan_tier.as_deref(), Some("prolite"));
+    assert!(codex.weekly_quota_only);
+    assert!(codex.five_hour_quota.is_none());
+    assert!(codex.secondary_buckets.is_empty());
+    assert!(!codex.windows.five_hour_is_quota_aligned);
+    assert_eq!(codex.freshness, FreshnessState::Live);
+    assert_eq!(pill.providers[0].window_label, "周");
+    assert_eq!(pill.providers[0].remaining_percent, Some(100.0));
+    assert!(!pill.tooltip_text.contains("5h"));
+    assert!(AlertEngine::default().evaluate(&vm, &cfg.alerts).is_empty());
+
+    let (partial, _) = project(now + 30_000);
+    assert!(partial.providers[1].weekly_quota_only);
+    assert!(partial.providers[1].five_hour_quota.is_none());
+
+    let (waiting, _) = project(now + 60_000);
+    assert!(!waiting.providers[1].weekly_quota_only);
+    assert!(waiting.providers[1].five_hour_quota.is_none());
+    assert!(waiting.providers[1].secondary_buckets.is_empty());
+    let (restored, _) = project(now + 120_000);
+    let card = restored.providers[1].five_hour_quota.as_ref().unwrap();
+    assert_eq!(card.remaining_percent, Some(80.0));
+}
+
+#[test]
 fn plan_switch_from_fixed_to_rolling_weekly_uses_rolling_window() {
     let now_ms = Utc::now().timestamp_millis();
     let old_fixed_reset = now_ms + 3 * 86_400_000;

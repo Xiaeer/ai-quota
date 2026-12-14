@@ -20,7 +20,7 @@ use crate::format::{
 use crate::state::{HostCommand, Preference, QuotaStore};
 use crate::theme::{mono_font_family, ui_font_family, ResolvedTheme, ThemePalette};
 use crate::views::components::quota_card::{
-    provider_logo_path, render_money_inline, render_quota_card,
+    provider_logo_path, render_account_quotas, render_money_inline,
 };
 use crate::views::sparkline::render_sparkline;
 use crate::win32::{POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT};
@@ -774,24 +774,7 @@ impl PopoverView {
                 ),
         );
 
-        // Two-column quota cards
-        let quota_grid = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .gap(px(8.0))
-            .child(render_quota_card(
-                "5 小时额度",
-                provider.five_hour_quota.as_ref(),
-                now_ms,
-                palette,
-            ))
-            .child(render_quota_card(
-                "周额度",
-                provider.weekly_quota.as_ref(),
-                now_ms,
-                palette,
-            ));
+        let quota_grid = render_account_quotas(provider, now_ms, palette, px(8.0));
 
         // Model selector + Codex tier pill
         let model_display = model_rows

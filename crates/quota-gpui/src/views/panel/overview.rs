@@ -16,7 +16,7 @@ use crate::state::QuotaStore;
 use crate::theme::{mono_font_family, ResolvedTheme, ThemePalette};
 use crate::views::charts::spending_trend::render_spending_trend_chart;
 use crate::views::components::quota_card::{
-    provider_logo_path, render_money_inline, render_quota_card,
+    provider_logo_path, render_account_quotas, render_money_inline,
 };
 use crate::views::panel::MainPanelView;
 use crate::views::sparkline::render_sparkline;
@@ -709,24 +709,6 @@ fn render_provider_summary_card(
                         ),
                 ),
         )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .child(render_quota_card(
-                    "5 小时额度",
-                    provider.five_hour_quota.as_ref(),
-                    now_ms,
-                    palette,
-                ))
-                .child(render_quota_card(
-                    "周额度",
-                    provider.weekly_quota.as_ref(),
-                    now_ms,
-                    palette,
-                )),
-        )
+        .child(render_account_quotas(provider, now_ms, palette, px(10.0)))
         .child(decision_strip)
 }

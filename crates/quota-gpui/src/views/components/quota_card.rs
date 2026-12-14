@@ -1,5 +1,5 @@
 use gpui::{div, prelude::*, px, relative, FontWeight, Hsla, Pixels};
-use quota_core::model::{CurrencyMode, FreshnessState, ProviderId, QuotaCardView};
+use quota_core::model::{CurrencyMode, FreshnessState, ProviderId, ProviderView, QuotaCardView};
 
 use crate::assets::{ANTIGRAVITY_LOGO_PATH, CODEX_LOGO_PATH};
 use crate::format::{
@@ -65,7 +65,30 @@ pub fn render_money_inline(
     row
 }
 
-pub fn render_quota_card(
+pub fn render_account_quotas(
+    provider: &ProviderView,
+    now_ms: i64,
+    palette: &ThemePalette,
+    gap: Pixels,
+) -> gpui::Div {
+    let mut row = div().w_full().flex().flex_row().gap(gap);
+    if !provider.weekly_quota_only {
+        row = row.child(render_quota_card(
+            "5 小时额度",
+            provider.five_hour_quota.as_ref(),
+            now_ms,
+            palette,
+        ));
+    }
+    row.child(render_quota_card(
+        "周额度",
+        provider.weekly_quota.as_ref(),
+        now_ms,
+        palette,
+    ))
+}
+
+fn render_quota_card(
     title: &'static str,
     card: Option<&QuotaCardView>,
     now_ms: i64,

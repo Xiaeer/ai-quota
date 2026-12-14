@@ -14,6 +14,7 @@ static ANTIGRAVITY_PNG: &[u8] =
     include_bytes!("../../../ui/src/assets/provider-logos/antigravity.png");
 static CODEX_PNG: &[u8] = include_bytes!("../../../ui/src/assets/provider-logos/codex.png");
 pub static APP_ICON_PNG: &[u8] = include_bytes!("../../quota-desktop/icons/32x32.png");
+static PANEL_ICON_PNG: &[u8] = include_bytes!("../../quota-desktop/icons/128x128.png");
 
 pub struct EmbeddedAssets;
 
@@ -22,7 +23,7 @@ impl AssetSource for EmbeddedAssets {
         let bytes = match path {
             ANTIGRAVITY_LOGO_PATH => Some(Cow::Borrowed(ANTIGRAVITY_PNG)),
             CODEX_LOGO_PATH => Some(Cow::Borrowed(CODEX_PNG)),
-            APP_ICON_PATH => Some(Cow::Borrowed(APP_ICON_PNG)),
+            APP_ICON_PATH => Some(Cow::Borrowed(PANEL_ICON_PNG)),
             _ => None,
         };
         Ok(bytes)

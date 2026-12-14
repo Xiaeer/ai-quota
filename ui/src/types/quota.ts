@@ -315,6 +315,7 @@ export interface ProviderView {
   subscriptionMonthlyUsd: number;
   freshness: FreshnessState;
   snapshotAgeSecs: number | null;
+  weeklyQuotaOnly?: boolean;
   fiveHourQuota: QuotaCardView | null;
   weeklyQuota: QuotaCardView | null;
   secondaryBuckets: QuotaCardView[];

@@ -338,6 +338,44 @@ struct ProviderProjection {
     next_rolling_expiry_ms: Option<i64>,
 }
 
+// Ledger snapshots are ordered by observation time. Select both account
+// windows from the same uninterrupted plan period, even after Plus -> Pro
+// -> Plus. Model buckets and missing plan labels cannot change the plan.
+fn current_account_period(
+    provider: ProviderId,
+    snapshots: &[QuotaSnapshot],
+    now_ms: i64,
+) -> &[QuotaSnapshot] {
+    if provider != ProviderId::Codex {
+        return snapshots;
+    }
+    let mut current_plan: Option<&str> = None;
+    let mut start_ms = now_ms;
+    for snapshot in snapshots.iter().rev() {
+        if snapshot.observed_at_ms > now_ms
+            || snapshot.bucket_kind != QuotaBucketKind::Account
+            || snapshot.window_kind == WindowKind::Other
+        {
+            continue;
+        }
+        let Some(plan) = snapshot
+            .plan_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if current_plan.is_some_and(|current| !current.eq_ignore_ascii_case(plan)) {
+            let start = snapshots.partition_point(|s| s.observed_at_ms < start_ms);
+            return &snapshots[start..];
+        }
+        current_plan = Some(plan);
+        start_ms = snapshot.observed_at_ms;
+    }
+    snapshots
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_provider_view(
     provider: ProviderId,
@@ -371,19 +409,9 @@ fn build_provider_view(
             .max();
     }
 
-    // Resolve primary 5h & weekly quota snapshots
-    let latest_5h = select_latest_account_snapshot(&snapshots, WindowKind::FiveHour, now_ms);
-    let latest_wk = select_latest_account_snapshot(&snapshots, WindowKind::Weekly, now_ms);
-
-    let plan_tier = latest_wk
-        .and_then(|s| s.plan_tier.clone())
-        .or_else(|| latest_5h.and_then(|s| s.plan_tier.clone()))
-        .or_else(|| {
-            Some(match provider {
-                ProviderId::Antigravity => cfg.antigravity.plan.clone(),
-                ProviderId::Codex => cfg.codex.plan.clone(),
-            })
-        });
+    let account_period = current_account_period(provider, &snapshots, now_ms);
+    let latest_5h = select_latest_account_snapshot(account_period, WindowKind::FiveHour, now_ms);
+    let latest_wk = select_latest_account_snapshot(account_period, WindowKind::Weekly, now_ms);
 
     // Calendar week fallback boundaries (Monday 00:00 local)
     let now_local = DateTime::<Utc>::from_timestamp_millis(now_ms)
@@ -396,15 +424,6 @@ fn build_provider_view(
     let cal_week_start_ms = local_midnight_ms(cal_week_start_date).unwrap_or(now_ms - WEEKLY_MS);
     let cal_week_end_ms = local_midnight_ms(cal_week_start_date + Duration::days(7))
         .unwrap_or(cal_week_start_ms + WEEKLY_MS);
-
-    // Determine aligned 5h & weekly cycle boundaries
-    let (five_h_start_ms, five_h_aligned) = match latest_5h.and_then(|s| s.reset_at_ms) {
-        Some(reset_ms) if reset_ms > 86_400_000 => {
-            let (s, _) = align_quota_cycle(reset_ms, FIVE_HOUR_MS, now_ms);
-            (s, true)
-        }
-        _ => (now_ms - FIVE_HOUR_MS, false),
-    };
 
     // Load persisted weekly cycles BEFORE resolving window mode so sparse rolling epochs that
     // dropped to 1 snapshot after 14-day retention pruning keep their persisted rolling mode.
@@ -501,6 +520,47 @@ fn build_provider_view(
     } else {
         Some(latest_wk_plan_norm.clone())
     };
+    // A newer weekly-only Pro report supersedes a legacy 5h limit. Use
+    // the observed plan for this cycle, never the configured billing price.
+    // If the service sends both windows again, honor the new 5h reading.
+    let weekly_quota_only = provider == ProviderId::Codex
+        && matches!(
+            latest_wk_plan_norm.replace([' ', '-', '_'], "").as_str(),
+            "pro" | "prolite" | "pro100" | "pro200" | "pro500"
+        )
+        && latest_wk.is_some_and(|weekly| {
+            latest_5h.is_none_or(|five| {
+                five.disabled
+                    || five.used_percent.is_none()
+                    || five.observed_at_ms < weekly.observed_at_ms
+            })
+        });
+    let latest_5h = latest_5h.filter(|_| !weekly_quota_only);
+    let plan_tier = latest_wk
+        .and_then(|s| s.plan_tier.clone())
+        .filter(|plan| !plan.trim().is_empty())
+        .or_else(|| latest_5h.and_then(|s| s.plan_tier.clone()))
+        .or_else(|| {
+            latest_wk_plan_opt
+                .clone()
+                .filter(|_| provider == ProviderId::Codex)
+        })
+        .or_else(|| {
+            Some(match provider {
+                ProviderId::Antigravity => cfg.antigravity.plan.clone(),
+                ProviderId::Codex => cfg.codex.plan.clone(),
+            })
+        });
+
+    // Usage remains available as a rolling statistic without a quota window.
+    let (five_h_start_ms, five_h_aligned) = match latest_5h.and_then(|s| s.reset_at_ms) {
+        Some(reset_ms) if reset_ms > 86_400_000 => {
+            let (s, _) = align_quota_cycle(reset_ms, FIVE_HOUR_MS, now_ms);
+            (s, true)
+        }
+        _ => (now_ms - FIVE_HOUR_MS, false),
+    };
+
     let same_plan_cycles: Vec<&WeeklyCycleRecord> = existing_cycles
         .iter()
         .filter(|c| normalize_plan_tier(c.plan_tier.as_deref()) == latest_wk_plan_norm)
@@ -676,8 +736,16 @@ fn build_provider_view(
 
     // Secondary buckets (e.g., Antigravity 3P/Claude buckets or Codex spark bucket)
     let mut latest_secondary: BTreeMap<(String, String), &QuotaSnapshot> = BTreeMap::new();
+    let account_start_ms = account_period.first().map(|s| s.observed_at_ms);
     for s in &snapshots {
         if s.observed_at_ms > now_ms {
+            continue;
+        }
+        // An obsolete primary must not reappear under additional limits.
+        if s.bucket_kind == QuotaBucketKind::Account
+            && (account_start_ms.is_some_and(|start| s.observed_at_ms < start)
+                || (weekly_quota_only && s.window_kind == WindowKind::FiveHour))
+        {
             continue;
         }
         let is_primary_selected = latest_5h
@@ -1211,6 +1279,7 @@ fn build_provider_view(
             subscription_monthly_usd,
             freshness,
             snapshot_age_secs,
+            weekly_quota_only,
             five_hour_quota,
             weekly_quota,
             secondary_buckets,
@@ -1310,7 +1379,8 @@ pub(crate) fn archive_completed_cycles_before_prune(
     if snapshots.is_empty() {
         return Ok(());
     }
-    let latest_wk = select_latest_account_snapshot(&snapshots, WindowKind::Weekly, now_ms);
+    let account_period = current_account_period(provider, &snapshots, now_ms);
+    let latest_wk = select_latest_account_snapshot(account_period, WindowKind::Weekly, now_ms);
     let archive_bucket_id = latest_wk
         .map(|s| s.bucket_id.as_str())
         .unwrap_or(match provider {
@@ -2308,7 +2378,11 @@ pub fn build_pill_snapshot(vm: &DashboardViewModel) -> PillSnapshot {
             .and_then(|c| c.remaining_percent)
             .map(|r| format!("{r:.0}%"))
             .unwrap_or_else(|| "—".to_string());
-        tooltip_parts.push(format!("{short_label} 5h:{s5} 周:{sw}"));
+        if p.weekly_quota_only {
+            tooltip_parts.push(format!("{short_label} 周:{sw}"));
+        } else {
+            tooltip_parts.push(format!("{short_label} 5h:{s5} 周:{sw}"));
+        }
 
         badges.push(PillProviderBadge {
             provider: p.provider,

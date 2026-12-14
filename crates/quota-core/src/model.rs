@@ -811,6 +811,9 @@ pub struct ProviderView {
     pub subscription_monthly_usd: f64,
     pub freshness: FreshnessState,
     pub snapshot_age_secs: Option<i64>,
+    /// Distinguishes a weekly-only plan from a missing 5h reading.
+    #[serde(default)]
+    pub weekly_quota_only: bool,
     pub five_hour_quota: Option<QuotaCardView>,
     pub weekly_quota: Option<QuotaCardView>,
     pub secondary_buckets: Vec<QuotaCardView>,

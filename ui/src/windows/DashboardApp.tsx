@@ -9,7 +9,6 @@ import {
   ShieldCheck,
   Sun,
   TrendingDown,
-  Zap,
 } from "lucide-react";
 import type {
   AppConfig,
@@ -42,6 +41,8 @@ import {
   formatTokens,
   pricingFields,
 } from "../utils/format";
+
+const appIcon = new URL("../assets/ai-quota.png", import.meta.url).href;
 
 type NavTab = "overview" | "radar" | "providers" | "settings";
 type SessionOrder = "cost" | "tokens" | "time";
@@ -136,9 +137,7 @@ export function DashboardApp({
       <aside className="flex shrink-0 flex-col border-b border-quota-border bg-quota-sidebar p-3 md:w-60 md:justify-between md:border-r md:border-b-0 md:p-4">
         <div>
           <div className="flex items-center gap-3 px-2 pb-2 md:pb-5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-quota-agy-border bg-quota-agy-soft">
-              <Zap className="h-4.5 w-4.5 text-quota-agy" />
-            </div>
+            <img className="h-9 w-9 shrink-0" src={appIcon} alt="" draggable={false} />
             <div>
               <div className="text-base font-semibold tracking-tight text-quota-primary">AI Quota</div>
               <div className="text-xs text-quota-secondary">本地只读 Token 监控</div>
@@ -338,12 +337,14 @@ export function DashboardApp({
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <QuotaCard
-                        title="5 小时额度"
-                        card={p.fiveHourQuota}
-                        showForecast={p.fiveHourQuota?.forecast.status === "estimated"}
-                      />
+                    <div className={p.weeklyQuotaOnly ? "grid grid-cols-1" : "grid grid-cols-2 gap-2.5"}>
+                      {!p.weeklyQuotaOnly && (
+                        <QuotaCard
+                          title="5 小时额度"
+                          card={p.fiveHourQuota}
+                          showForecast={p.fiveHourQuota?.forecast.status === "estimated"}
+                        />
+                      )}
                       <QuotaCard
                         title="周额度"
                         card={p.weeklyQuota}
