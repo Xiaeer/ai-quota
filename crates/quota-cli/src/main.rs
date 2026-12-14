@@ -29,6 +29,10 @@ struct Cli {
     #[arg(long, global = true)]
     once: bool,
 
+    /// 完整校验历史会话文件，包括大小和修改时间都未变化的文件
+    #[arg(long)]
+    verify: bool,
+
     /// 输出结构化 JSON（DashboardViewModel）
     #[arg(long, global = true)]
     json: bool,
@@ -233,7 +237,7 @@ fn main() -> Result<()> {
 
     let ledger = Ledger::open(&default_ledger_path())?;
     let mut engine = QuotaEngine::new(cfg, cfg_path, fetched_path, ledger)?;
-    let (_, vm, _, _) = engine.refresh_once(true)?;
+    let (_, vm, _, _) = engine.refresh_once(cli.verify)?;
 
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&vm)?);

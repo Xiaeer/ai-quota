@@ -32,6 +32,16 @@ pub const WATCH_DEBOUNCE_MS: u64 = 750;
 pub const MIN_AUTO_REFRESH_GAP_MS: u64 = 5_000;
 const OFFLINE_BUDGET_REFRESH_MS: i64 = 60_000;
 
+// Rebuilding the view after a settings change does not require rehashing
+// every historical transcript. Only explicit verification pays that cost.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshMode {
+    Automatic,
+    Incremental,
+    Rebuild,
+    Verify,
+}
+
 pub struct QuotaEngine {
     pub config: AppConfig,
     pub config_path: PathBuf,
@@ -210,7 +220,12 @@ impl QuotaEngine {
         force_rebuild: bool,
         now_ms: i64,
     ) -> Result<(bool, DashboardViewModel, PillSnapshot, Vec<AlertEvent>)> {
-        let (changed, alerts) = self.refresh_inner(force_rebuild, now_ms, false)?;
+        let mode = if force_rebuild {
+            RefreshMode::Verify
+        } else {
+            RefreshMode::Incremental
+        };
+        let (changed, alerts) = self.refresh_inner(mode, now_ms)?;
         let vm = self
             .latest_dashboard
             .as_deref()
@@ -219,12 +234,9 @@ impl QuotaEngine {
         Ok((changed, vm.clone(), pill.clone(), alerts))
     }
 
-    fn refresh_inner(
-        &mut self,
-        force_rebuild: bool,
-        now_ms: i64,
-        automatic: bool,
-    ) -> Result<(bool, Vec<AlertEvent>)> {
+    fn refresh_inner(&mut self, mode: RefreshMode, now_ms: i64) -> Result<(bool, Vec<AlertEvent>)> {
+        let automatic = mode == RefreshMode::Automatic;
+        let force_rebuild = matches!(mode, RefreshMode::Verify | RefreshMode::Rebuild);
         let pricing_changed = self.refresh_pricing();
         let rebuild_all = force_rebuild || pricing_changed || self.snapshot_needs_refresh(now_ms);
         let mut any_changed = rebuild_all;
@@ -250,7 +262,7 @@ impl QuotaEngine {
                 provider,
                 key: &scopes[&provider],
             });
-            let out = if force_rebuild {
+            let out = if mode == RefreshMode::Verify {
                 collector.verify_and_collect(&mut self.ledger, now_ms)?
             } else if automatic {
                 collector.collect_automatic(&mut self.ledger, now_ms)?
@@ -533,8 +545,8 @@ pub struct PublishedSnapshots {
 }
 
 impl Updates {
-    fn refresh(&self, engine: &mut QuotaEngine, force: bool, now_ms: i64) -> Result<bool> {
-        let (changed, alerts) = engine.refresh_inner(force, now_ms, true)?;
+    fn refresh(&self, engine: &mut QuotaEngine, mode: RefreshMode, now_ms: i64) -> Result<bool> {
+        let (changed, alerts) = engine.refresh_inner(mode, now_ms)?;
         let deadline = engine
             .codex_provider
             .deferred_logs_ms
@@ -584,7 +596,7 @@ pub struct WatchHub {
     engine: Arc<Mutex<QuotaEngine>>,
     updates: Updates,
     alerts: Arc<Mutex<Option<mpsc::UnboundedReceiver<AlertEvent>>>>,
-    force_tx: mpsc::Sender<()>,
+    force_tx: mpsc::Sender<RefreshMode>,
     schedule_tx: watch::Sender<WatchSchedule>,
 }
 
@@ -619,7 +631,7 @@ impl WatchHub {
         };
         // The receiver already exists, so initial alerts remain queued until the desktop is ready.
         if scan_now {
-            if let Err(err) = updates.refresh(&mut engine, true, now_ms) {
+            if let Err(err) = updates.refresh(&mut engine, RefreshMode::Rebuild, now_ms) {
                 eprintln!("首次本地扫描失败: {err:#}");
             }
         }
@@ -795,7 +807,7 @@ impl WatchHub {
         self.updates.publish(&engine);
         self.updates.deliver_alerts(&mut engine, alerts);
         // Persist the recalculated archive and collect any new source events after commit.
-        self.trigger_force_refresh();
+        self.trigger_rebuild();
         Ok(dashboard)
     }
 
@@ -823,21 +835,41 @@ impl WatchHub {
         Ok(self.lock_engine()?.pricing.effective_rows())
     }
 
+    pub fn trigger_rebuild(&self) {
+        let _ = self.force_tx.try_send(RefreshMode::Rebuild);
+    }
+
     pub fn trigger_force_refresh(&self) {
-        let _ = self.force_tx.try_send(());
+        let _ = self.force_tx.try_send(RefreshMode::Verify);
+    }
+
+    pub fn refresh_after_config_change(&self) -> Result<()> {
+        let mut engine = self.lock_engine()?;
+        self.updates.refresh(
+            &mut engine,
+            RefreshMode::Rebuild,
+            Utc::now().timestamp_millis(),
+        )?;
+        Ok(())
     }
 
     pub fn refresh_published(&self) -> Result<()> {
         let mut engine = self.lock_engine()?;
-        self.updates
-            .refresh(&mut engine, true, Utc::now().timestamp_millis())?;
+        self.updates.refresh(
+            &mut engine,
+            RefreshMode::Verify,
+            Utc::now().timestamp_millis(),
+        )?;
         Ok(())
     }
 
     pub fn force_refresh(&self) -> Result<DashboardViewModel> {
         let mut engine = self.lock_engine()?;
-        self.updates
-            .refresh(&mut engine, true, Utc::now().timestamp_millis())?;
+        self.updates.refresh(
+            &mut engine,
+            RefreshMode::Verify,
+            Utc::now().timestamp_millis(),
+        )?;
         Ok(engine
             .latest_dashboard
             .as_deref()
@@ -848,7 +880,8 @@ impl WatchHub {
     fn ensure_fresh(&self, engine: &mut QuotaEngine) -> Result<()> {
         let now_ms = Utc::now().timestamp_millis();
         if engine.snapshot_needs_refresh(now_ms) {
-            self.updates.refresh(engine, false, now_ms)?;
+            self.updates
+                .refresh(engine, RefreshMode::Automatic, now_ms)?;
         }
         Ok(())
     }
@@ -923,7 +956,7 @@ fn reconcile_watches(
 async fn watch_sources(
     engine: Arc<Mutex<QuotaEngine>>,
     updates: Updates,
-    mut force_rx: mpsc::Receiver<()>,
+    mut force_rx: mpsc::Receiver<RefreshMode>,
     mut schedule_rx: watch::Receiver<WatchSchedule>,
 ) {
     let (fs_tx, mut fs_rx) = mpsc::channel(1);
@@ -943,10 +976,10 @@ async fn watch_sources(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
 
     loop {
-        let force = tokio::select! {
-            force = force_rx.recv() => {
-                if force.is_none() { break; }
-                true
+        let mode = tokio::select! {
+            requested = force_rx.recv() => {
+                let Some(requested) = requested else { break };
+                requested
             }
             Ok(()) = schedule_rx.changed() => {
                 schedule = schedule_rx.borrow_and_update().clone();
@@ -976,7 +1009,7 @@ async fn watch_sources(
                 if !due {
                     continue;
                 }
-                false
+                RefreshMode::Automatic
             }
         };
 
@@ -986,7 +1019,7 @@ async fn watch_sources(
         let scan_updates = updates.clone();
         let changed = match tokio::task::spawn_blocking(move || {
             let mut engine = scan_engine.lock().ok()?;
-            Some(scan_updates.refresh(&mut engine, force, Utc::now().timestamp_millis()))
+            Some(scan_updates.refresh(&mut engine, mode, Utc::now().timestamp_millis()))
         })
         .await
         {
@@ -998,7 +1031,7 @@ async fn watch_sources(
             _ => break,
         };
         last_run = Instant::now();
-        if changed || force || last_run >= idle_deadline {
+        if changed || mode != RefreshMode::Automatic || last_run >= idle_deadline {
             idle_deadline = last_run + schedule.idle;
         }
     }
@@ -1040,12 +1073,19 @@ mod tests {
             ));
             assert!(!hub
                 .updates
-                .refresh(&mut engine, false, initial.dashboard.generated_at_ms)
+                .refresh(
+                    &mut engine,
+                    RefreshMode::Automatic,
+                    initial.dashboard.generated_at_ms
+                )
                 .unwrap());
         }
         assert!(Arc::ptr_eq(&initial, &hub.published().unwrap()));
+        hub.refresh_after_config_change().unwrap();
+        let after_save = hub.published().unwrap();
+        assert!(after_save.dashboard.revision > initial.dashboard.revision);
         hub.refresh_published().unwrap();
-        assert!(hub.published().unwrap().dashboard.revision > initial.dashboard.revision);
+        assert!(hub.published().unwrap().dashboard.revision > after_save.dashboard.revision);
     }
 
     #[tokio::test]

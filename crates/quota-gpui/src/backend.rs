@@ -420,7 +420,7 @@ async fn rpc_worker(
                             true,
                             uninstall,
                         )?;
-                        hub.trigger_force_refresh();
+                        hub.trigger_rebuild();
                         Ok::<_, anyhow::Error>(message)
                     })
                     .await
@@ -516,7 +516,7 @@ async fn save_full_config_inner(
 // Commit and refresh are separate outcomes. Never discard a committed change on scan failure.
 async fn refresh_after_save(hub: &WatchHub) -> Option<String> {
     let hub = hub.clone();
-    spawn_blocking(move || hub.refresh_published())
+    spawn_blocking(move || hub.refresh_after_config_change())
         .await
         .map_err(anyhow::Error::from)
         .and_then(std::convert::identity)

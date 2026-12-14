@@ -111,19 +111,24 @@ fn collect_with_retry(
 /// At most one unchanged file per provider is read each minute by automatic scans.
 #[derive(Default)]
 struct FileRecheck {
-    next_at_ms: i64,
+    next_at_ms: Option<i64>,
     cursor: usize,
 }
 
 impl FileRecheck {
     fn select(&mut self, now_ms: i64, paths: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
-        if now_ms < self.next_at_ms {
+        // Reserve the rotating pass for long-lived watchers. A one-shot CLI
+        // query would otherwise hash the same first file on every invocation.
+        let deadline = self
+            .next_at_ms
+            .get_or_insert_with(|| now_ms.saturating_add(60_000));
+        if now_ms < *deadline {
             return None;
         }
         let paths: Vec<_> = paths.collect();
         let selected = paths.get(self.cursor.checked_rem(paths.len())?)?.clone();
         self.cursor = self.cursor.wrapping_add(1);
-        self.next_at_ms = now_ms.saturating_add(60_000);
+        *deadline = now_ms.saturating_add(60_000);
         Some(selected)
     }
 }

@@ -15,11 +15,16 @@ pub(super) struct CopyDirectory {
 }
 
 impl CopyDirectory {
-    pub fn create() -> Result<Self> {
-        Self::create_in(&spool_root())
+    pub fn create_budgeted(bytes: u64) -> Result<Self> {
+        Self::create_with_limit(&spool_root(), bytes)
     }
 
+    #[cfg(test)]
     fn create_in(root: &Path) -> Result<Self> {
+        Self::create_with_limit(root, 0)
+    }
+
+    fn create_with_limit(root: &Path, bytes: u64) -> Result<Self> {
         match create_private_root(root) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -29,6 +34,12 @@ impl CopyDirectory {
         let _spool_lock = lock_spool(root)?;
         if let Err(error) = sweep(root) {
             eprintln!("Codex 临时副本回收失败: {error:#}");
+        }
+        if bytes > 0 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            reserve_copy_bytes(root, bytes, now)?;
         }
         let directory = tempfile::Builder::new()
             .prefix(COPY_PREFIX)
@@ -63,6 +74,29 @@ impl Drop for CopyDirectory {
         drop(self.lease.take());
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+// Account before opening a destination. Failed copies still consume their
+// reservation. CLI and GUI share the same counter under the existing spool lock.
+const HOURLY_COPY_BYTES: u64 = 256 * 1024 * 1024;
+
+fn reserve_copy_bytes(root: &Path, bytes: u64, now: u64) -> Result<()> {
+    let path = root.join("copy_budget.json");
+    let (start, used) = if check_regular_file_if_present(&path)? {
+        let previous: (u64, u64) = serde_json::from_reader(File::open(&path)?)?;
+        if now.saturating_sub(previous.0) >= 3600 {
+            (now, 0)
+        } else {
+            previous
+        }
+    } else {
+        (now, 0)
+    };
+    anyhow::ensure!(
+        bytes <= HOURLY_COPY_BYTES.saturating_sub(used),
+        "日志恢复副本超过每小时 256 MiB 限额，本次跳过（已预留 {used} 字节，需 {bytes} 字节）"
+    );
+    crate::config::write_string_atomic(&path, &serde_json::to_string(&(start, used + bytes))?)
 }
 
 fn create_private_root(root: &Path) -> std::io::Result<()> {
@@ -190,6 +224,16 @@ mod tests {
     use super::*;
 
     const CHILD_ROOT: &str = "AI_QUOTA_TEST_LOG_COPY_SPOOL";
+
+    #[test]
+    fn copy_budget_survives_reopening_and_rejects_excess_before_copying() {
+        let root = tempfile::tempdir().unwrap();
+        reserve_copy_bytes(root.path(), HOURLY_COPY_BYTES - 1, 100).unwrap();
+        reserve_copy_bytes(root.path(), 1, 101).unwrap();
+        assert!(reserve_copy_bytes(root.path(), 1, 3699).is_err());
+        reserve_copy_bytes(root.path(), HOURLY_COPY_BYTES, 3700).unwrap();
+        assert!(reserve_copy_bytes(root.path(), 1, 3700).is_err());
+    }
 
     #[cfg(windows)]
     #[test]

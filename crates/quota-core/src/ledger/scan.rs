@@ -81,6 +81,29 @@ impl Ledger {
         {
             return Ok(Some((0, 0)));
         }
+        // A large import touches many index pages repeatedly. A small cache
+        // spills dirty pages to the WAL over and over before the same commit.
+        // Keep the default memory footprint for routine incremental scans.
+        if changes.events.len() + changes.snapshots.len() < 32_768 {
+            return self.write_scan(scope, expected_generation, changes);
+        }
+        let previous: i64 = self
+            .conn
+            .pragma_query_value(None, "cache_size", |r| r.get(0))?;
+        self.conn.pragma_update(None, "cache_size", -16_384)?;
+        let result = self.write_scan(scope, expected_generation, changes);
+        // Restore on rollback too. Cache housekeeping cannot invalidate a commit.
+        let _ = self.conn.pragma_update(None, "cache_size", previous);
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory");
+        result
+    }
+
+    fn write_scan(
+        &mut self,
+        scope: ScanScope<'_>,
+        expected_generation: i64,
+        changes: ScanBatchChanges<'_>,
+    ) -> Result<Option<(usize, usize)>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

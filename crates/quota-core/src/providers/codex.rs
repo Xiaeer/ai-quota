@@ -4,10 +4,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::DateTime;
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1236,10 +1236,11 @@ fn make_codex_snapshot_id(
 }
 
 // ============================================================================
-// Zero-Write Temp-Copy Reader for `logs_2.sqlite` (Never creates -wal/-shm in codex_home!)
+// Read-only log views. Only rollback recovery needs a writable private copy.
 // ============================================================================
 
 mod log_copy_spool;
+mod log_view;
 use log_copy_spool::CopyDirectory;
 
 pub(crate) use log_copy_spool::cleanup_abandoned_logs_copies;
@@ -1268,128 +1269,132 @@ impl Drop for TempLogsDb {
     }
 }
 
-fn logs2_fingerprint(db_path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(db_path).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return None;
-    }
-    let db_len = meta.len();
-    let db_mtime = file_mtime_ms(&meta);
-
-    let sidecar_meta = |suffix: &str| -> (u64, i64) {
-        let p = PathBuf::from(format!("{}{suffix}", db_path.display()));
-        match fs::symlink_metadata(&p) {
-            Ok(m) if m.is_file() && !m.file_type().is_symlink() => (m.len(), file_mtime_ms(&m)),
-            _ => (0, 0),
-        }
-    };
-    let (wal_len, wal_mtime) = sidecar_meta("-wal");
-    let (shm_len, shm_mtime) = sidecar_meta("-shm");
-    let (jnl_len, jnl_mtime) = sidecar_meta("-journal");
-    Some(format!(
-        "{db_len}:{db_mtime}:{wal_len}:{wal_mtime}:{shm_len}:{shm_mtime}:{jnl_len}:{jnl_mtime}"
-    ))
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut path = db.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
 }
 
-/// Copies `logs_2.sqlite` (plus `-wal` and `-journal` if present) using plain OS read-only file
-/// reads into an isolated temp directory, verifies the source fingerprint did not change across
-/// the copy plus `PRAGMA quick_check(1)` on the private copy (so SQLite automatically rolls back
-/// any active uncommitted rollback-journal transaction in the private copy!), and closes SQLite
-/// before deleting the temp directory on drop so zero files leak on Windows.
-pub fn open_logs_sqlite_isolated_copy(db_path: &Path) -> Result<Option<TempLogsDb>> {
-    let meta = match fs::symlink_metadata(db_path) {
-        Ok(m) => m,
-        Err(_) => return Ok(None),
-    };
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return Ok(None);
-    }
-
-    const MAX_ATTEMPTS: usize = 3;
-    let mut last_err: Option<anyhow::Error> = None;
-
-    for attempt in 0..MAX_ATTEMPTS {
-        let Some(fp_before) = logs2_fingerprint(db_path) else {
-            return Ok(None);
-        };
-        let tmp_dir = CopyDirectory::create()?;
-        let tmp_db = tmp_dir.path().join("logs_2.sqlite");
-        if let Err(e) = fs::copy(db_path, &tmp_db) {
-            last_err = Some(anyhow::anyhow!("复制 logs_2.sqlite 失败: {e}"));
-            if attempt + 1 < MAX_ATTEMPTS {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            continue;
-        }
-
-        // Copy both `-wal` (WAL mode) and `-journal` (rollback journal mode) without ignoring errors!
-        let mut sidecar_failed = false;
-        for suffix in ["-wal", "-journal"] {
-            let src_sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
-            if let Ok(sm) = fs::symlink_metadata(&src_sidecar) {
-                if sm.is_file() && !sm.file_type().is_symlink() {
-                    let tmp_sidecar = tmp_dir.path().join(format!("logs_2.sqlite{suffix}"));
-                    if let Err(e) = fs::copy(&src_sidecar, &tmp_sidecar) {
-                        last_err = Some(anyhow::anyhow!("复制 logs_2.sqlite{suffix} 失败: {e}"));
-                        sidecar_failed = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if sidecar_failed {
-            if attempt + 1 < MAX_ATTEMPTS {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            continue;
-        }
-
-        // Verify source files stayed unchanged across all copies to avoid torn WAL/journal snapshots.
-        let fp_after = logs2_fingerprint(db_path);
-        if fp_after.as_deref() != Some(fp_before.as_str()) {
-            last_err = Some(anyhow::anyhow!(
-                "logs_2.sqlite 在只读复制期间发生并发写入，待下次重试"
-            ));
-            if attempt + 1 < MAX_ATTEMPTS {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            continue;
-        }
-
-        let conn = match Connection::open(&tmp_db) {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = Some(anyhow::anyhow!("打开 logs_2.sqlite 临时副本失败: {e}"));
-                if attempt + 1 < MAX_ATTEMPTS {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
+// Include the WAL epoch and the two wal-index headers. Length and mtime
+// alone can stay the same when a WAL is reused by a long-lived Windows writer.
+// Do not read the OS lock bytes at offset 120 or any log records.
+fn logs2_fingerprint(db: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    for (suffix, header_len) in [("", 100), ("-wal", 32), ("-shm", 96), ("-journal", 28)] {
+        let path = sidecar(db, suffix);
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => {
+                hash.update([0]);
                 continue;
             }
+            result => result?,
         };
-        conn.busy_timeout(std::time::Duration::from_millis(2000))?;
-        let integrity_ok = conn
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-            .map(|s| s.eq_ignore_ascii_case("ok"))
-            .unwrap_or(false);
-        if !integrity_ok {
-            let _ = conn.close();
-            drop(tmp_dir);
-            last_err = Some(anyhow::anyhow!(
-                "logs_2.sqlite 临时副本一致性校验未通过，跳过本次扫描"
-            ));
-            if attempt + 1 < MAX_ATTEMPTS {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            continue;
+        anyhow::ensure!(meta.is_file(), "日志文件类型异常 {suffix}");
+        hash.update([1]);
+        hash.update(meta.len().to_le_bytes());
+        for stamp in [meta.created(), meta.modified()] {
+            let ns = stamp
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            hash.update(ns.to_le_bytes());
         }
-
-        return Ok(Some(TempLogsDb {
-            conn: Some(conn),
-            directory: tmp_dir,
-        }));
+        let mut buf = [0; 100];
+        let len = meta.len().min(header_len) as usize;
+        File::open(&path)?.read_exact(&mut buf[..len])?;
+        hash.update(&buf[..len]);
     }
+    Ok(digest_to_hex(&hash.finalize()))
+}
 
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无法获取一致的 logs_2.sqlite 只读副本")))
+fn optional_log_file(path: &Path) -> Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(File::open(path)?)),
+        Ok(_) => anyhow::bail!("日志旁路文件类型异常"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn check_log_integrity(conn: &Connection) -> Result<()> {
+    let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    anyhow::ensure!(check.eq_ignore_ascii_case("ok"), "日志数据库一致性校验失败");
+    Ok(())
+}
+
+/// Only a non-empty rollback journal needs a writable recovery copy. Normal
+/// WAL databases must never fall back to copying on contention or query errors.
+pub fn open_logs_sqlite_isolated_copy(db_path: &Path) -> Result<Option<TempLogsDb>> {
+    let Some(main) = optional_log_file(db_path)? else {
+        return Ok(None);
+    };
+    let before = logs2_fingerprint(db_path)?;
+    let files = [
+        ("", Some(main)),
+        ("-wal", optional_log_file(&sidecar(db_path, "-wal"))?),
+        (
+            "-journal",
+            optional_log_file(&sidecar(db_path, "-journal"))?,
+        ),
+    ];
+    let mut inputs = Vec::new();
+    let mut total = 0u64;
+    for (suffix, file) in files {
+        if let Some(file) = file {
+            let len = file.metadata()?.len();
+            total = total.saturating_add(len);
+            inputs.push((suffix, file, len));
+        }
+    }
+    let directory = CopyDirectory::create_budgeted(total)?;
+    let path = directory.path().join("logs_2.sqlite");
+    for (suffix, file, len) in inputs {
+        let mut dest = File::create_new(sidecar(&path, suffix))?;
+        let copied = std::io::copy(&mut file.take(len), &mut dest)?;
+        anyhow::ensure!(copied == len, "日志文件在复制期间被截断");
+    }
+    anyhow::ensure!(logs2_fingerprint(db_path)? == before, "复制期间日志已变化");
+    let conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;")?;
+    check_log_integrity(&conn)?;
+    conn.execute_batch("PRAGMA query_only=ON;")?;
+    Ok(Some(TempLogsDb {
+        conn: Some(conn),
+        directory,
+    }))
+}
+
+fn query_stable_logs<T>(
+    path: &Path,
+    stamp: &str,
+    full_check: bool,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let journal = optional_log_file(&sidecar(path, "-journal"))?;
+    let recovery = journal
+        .as_ref()
+        .map(File::metadata)
+        .transpose()?
+        .is_some_and(|m| m.len() > 0);
+    let result = if recovery {
+        let copy = open_logs_sqlite_isolated_copy(path)?
+            .ok_or_else(|| anyhow::anyhow!("回滚恢复期间日志库不可用"))?;
+        read(copy.conn())?
+    } else {
+        let wal = optional_log_file(&sidecar(path, "-wal"))?;
+        log_view::query(path, wal, |conn| {
+            if full_check {
+                check_log_integrity(conn)?;
+            }
+            read(conn)
+        })?
+    };
+    anyhow::ensure!(
+        logs2_fingerprint(path)? == stamp,
+        "查询期间日志已变化，稍后重试"
+    );
+    Ok(result)
 }
 
 pub fn parse_structured_quota_headers(body: &str, observed_at_ms: i64) -> Vec<QuotaSnapshot> {
@@ -1563,12 +1568,8 @@ struct LogsDbCursor {
     fingerprint: String,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pending_threads: BTreeSet<String>,
-}
-
-struct Logs2QuotaResult {
-    snapshots: Vec<QuotaSnapshot>,
-    checkpoint: Option<ScanCheckpoint>,
-    warning: Option<String>,
+    #[serde(default)]
+    checked_at_ms: i64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1581,18 +1582,11 @@ fn read_structured_quota_from_conn(
     mtime_ms: i64,
     prev_cursor: Option<&LogsDbCursor>,
     now_ms: i64,
-) -> Logs2QuotaResult {
-    let max_id: i64 =
-        match conn.query_row("SELECT COALESCE(MAX(id), 0) FROM logs", [], |r| r.get(0)) {
-            Ok(id) => id,
-            Err(e) => {
-                return Logs2QuotaResult {
-                    snapshots: Vec::new(),
-                    checkpoint: None, // NEVER advance cursor on query error
-                    warning: Some(format!("无法读取 logs_2.sqlite 表结构：{e}")),
-                };
-            }
-        };
+    checked_at_ms: i64,
+) -> Result<(Vec<QuotaSnapshot>, ScanCheckpoint)> {
+    let max_id: i64 = conn
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM logs", [], |r| r.get(0))
+        .context("无法读取 logs_2.sqlite 表结构")?;
 
     let make_cp = |id: i64| ScanCheckpoint {
         key: cp_key.to_string(),
@@ -1605,46 +1599,17 @@ fn read_structured_quota_from_conn(
             max_id: id,
             fingerprint: fingerprint.to_string(),
             pending_threads: BTreeSet::new(),
+            checked_at_ms,
         })
         .ok(),
         updated_at_ms: now_ms,
     };
 
+    // The range query below also handles an empty range of matching rows.
+    // Avoid reading it twice to probe for quota headers first.
     let (need_full_scan, since_id) = match prev_cursor {
-        Some(c) if max_id == c.max_id => {
-            return Logs2QuotaResult {
-                snapshots: Vec::new(),
-                checkpoint: Some(make_cp(max_id)),
-                warning: None,
-            };
-        }
-        Some(c) if max_id > c.max_id => {
-            // Propagate SQL errors strictly — NEVER swallow errors as "no new rows"!
-            let probe: Result<Option<i64>, rusqlite::Error> = conn
-                .query_row(
-                    "SELECT 1 FROM logs WHERE id > ?1 AND id <= ?2 AND target = 'codex_http_client::client' AND instr(feedback_log_body, '\"x-codex-active-limit\"') > 0 LIMIT 1",
-                    params![c.max_id, max_id],
-                    |r| r.get(0),
-                )
-                .optional();
-            match probe {
-                Ok(None) => {
-                    return Logs2QuotaResult {
-                        snapshots: Vec::new(),
-                        checkpoint: Some(make_cp(max_id)),
-                        warning: None,
-                    };
-                }
-                Ok(Some(_)) => (false, c.max_id),
-                Err(e) => {
-                    return Logs2QuotaResult {
-                        snapshots: Vec::new(),
-                        checkpoint: None, // Do NOT advance max_id on error!
-                        warning: Some(format!("探测 logs_2.sqlite 增量额度失败：{e}")),
-                    };
-                }
-            }
-        }
+        Some(c) if max_id == c.max_id => return Ok((Vec::new(), make_cp(max_id))),
+        Some(c) if max_id > c.max_id => (false, c.max_id),
         _ => (true, 0),
     };
 
@@ -1728,18 +1693,8 @@ fn read_structured_quota_from_conn(
         Ok(())
     })();
 
-    match read_res {
-        Ok(()) => Logs2QuotaResult {
-            snapshots,
-            checkpoint: Some(make_cp(max_id)),
-            warning: None,
-        },
-        Err(e) => Logs2QuotaResult {
-            snapshots: Vec::new(),
-            checkpoint: None, // Never advance cursor on error!
-            warning: Some(format!("查询 logs_2.sqlite 结构化额度失败：{e}")),
-        },
-    }
+    read_res.context("查询 logs_2.sqlite 结构化额度失败")?;
+    Ok((snapshots, make_cp(max_id)))
 }
 
 /// A missing cursor, rotation, or an in-place edit needs the conservative path.
@@ -1777,11 +1732,11 @@ fn changed_http_threads(
     Some(threads)
 }
 
-fn enrich_http_response_timings_from_conn(
+fn match_http_response_timings(
     conn: &Connection,
-    events: &mut [UsageEvent],
+    events: &[&UsageEvent],
     mut occupied: HashSet<(String, i64)>,
-) -> usize {
+) -> Result<Vec<(usize, i64)>> {
     let mut thread_ranges: HashMap<String, (i64, i64)> = HashMap::new();
     for ev in events.iter() {
         if ev.response_received_at_ms.is_some() {
@@ -1806,21 +1761,33 @@ fn enrich_http_response_timings_from_conn(
             .or_insert((start_ms, end_ms));
     }
     if thread_ranges.is_empty() {
-        return 0;
+        return Ok(Vec::new());
     }
 
-    let Ok(mut stmt) = conn.prepare(
+    let mut stmt = match conn.prepare(
         "SELECT id, ts, ts_nanos, feedback_log_body FROM logs
          WHERE thread_id = ?1 AND ts >= ?2 AND ts <= ?3
-           AND target = 'codex_http_client::client'
+           AND target = 'codex_http_client::client' AND feedback_log_body IS NOT NULL
          ORDER BY ts ASC, ts_nanos ASC, id ASC",
-    ) else {
-        return 0;
+    ) {
+        Ok(stmt) => stmt,
+        Err(error) => {
+            // Older logs may have quota headers but no per-thread timing data.
+            // Do not treat an actual read failure as a successful empty match.
+            let has_thread_id: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('logs') WHERE name = 'thread_id' COLLATE NOCASE)",
+                [], |row| row.get(0),
+            )?;
+            if has_thread_id {
+                return Err(error.into());
+            }
+            return Ok(Vec::new());
+        }
     };
 
     let mut responses_by_thread: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
     for (tid, (start_ms, end_ms)) in thread_ranges {
-        let Ok(rows) = stmt.query_map(
+        let rows = stmt.query_map(
             params![tid, start_ms / 1_000, (end_ms + 999) / 1_000],
             |r| {
                 Ok((
@@ -1830,11 +1797,10 @@ fn enrich_http_response_timings_from_conn(
                     r.get::<_, String>(3)?,
                 ))
             },
-        ) else {
-            continue;
-        };
+        )?;
         let mut parsed = Vec::new();
-        for (id, ts, nanos, body) in rows.flatten() {
+        for row in rows {
+            let (id, ts, nanos, body) = row?;
             let prefix = body.split("headers=").next().unwrap_or("");
             if extract_kv_field(prefix, "api.path").as_deref() != Some("/responses")
                 || extract_kv_field(prefix, "http.method").as_deref() != Some("POST")
@@ -1894,16 +1860,15 @@ fn enrich_http_response_timings_from_conn(
         }
     }
 
-    let mut matched = 0usize;
+    let mut matched = Vec::new();
     for (idx, opt) in assigned.into_iter().enumerate() {
         if let Some((rid, rms)) = opt {
             if match_counts.get(&rid).copied() == Some(1) {
-                events[idx].response_received_at_ms = Some(rms);
-                matched += 1;
+                matched.push((idx, rms));
             }
         }
     }
-    matched
+    Ok(matched)
 }
 
 fn extract_kv_field(prefix: &str, name: &str) -> Option<String> {
@@ -1942,10 +1907,122 @@ fn extract_kv_field(prefix: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 type PreScanHook = Box<dyn FnMut(&Path) + Send>;
 
-const LOGS_COPY_INTERVAL_MS: i64 = 30_000;
+const LOGS_SCAN_INTERVAL_MS: i64 = 30_000;
+const LOGS_CHECK_INTERVAL_MS: i64 = 60 * 60_000;
+
+struct LogRetry {
+    after_ms: i64,
+    delay_ms: i64,
+    warning: String,
+}
+
+struct LogScan<'a> {
+    path: &'a Path,
+    scope: &'a str,
+    key: &'a str,
+    previous: Option<(&'a ScanCheckpoint, &'a LogsDbCursor)>,
+    new_threads: &'a BTreeSet<String>,
+    now_ms: i64,
+}
+
+impl LogScan<'_> {
+    fn collect(
+        &self,
+        ledger: &Ledger,
+        batch: &ScanBatch,
+        automatic: bool,
+        deferred_ms: &mut Option<i64>,
+    ) -> Result<Option<LogChanges>> {
+        let meta = fs::symlink_metadata(self.path)?;
+        let identity = file_identity(self.path, &meta);
+        let stamp = logs2_fingerprint(self.path)?;
+        let previous = self.previous.filter(|(cp, _)| cp.file_identity == identity);
+        let cursor = previous.map(|(_, cursor)| cursor);
+        let unchanged = cursor.is_some_and(|c| c.fingerprint == stamp);
+        if unchanged
+            && self.new_threads.is_empty()
+            && cursor.is_some_and(|c| c.pending_threads.is_empty())
+        {
+            return Ok(None);
+        }
+        if let Some((cp, _)) = previous {
+            let deadline = cp.updated_at_ms.saturating_add(LOGS_SCAN_INTERVAL_MS);
+            if automatic && cp.updated_at_ms <= self.now_ms && self.now_ms < deadline {
+                *deferred_ms = Some(deadline);
+                return Ok(None);
+            }
+        }
+
+        // A full quick_check traverses the entire database. After establishing
+        // a baseline, use SQLite's WAL checksums and bound full checks to hourly.
+        let last_check = cursor.map_or(0, |c| c.checked_at_ms);
+        let full_check = last_check == 0
+            || !(0..LOGS_CHECK_INTERVAL_MS).contains(&self.now_ms.saturating_sub(last_check));
+        query_stable_logs(self.path, &stamp, full_check, |conn| {
+            let (snapshots, checkpoint) = read_structured_quota_from_conn(
+                conn,
+                self.scope,
+                self.key,
+                &identity,
+                &stamp,
+                file_mtime_ms(&meta),
+                cursor,
+                self.now_ms,
+                if full_check { self.now_ms } else { last_check },
+            )?;
+            let affected =
+                changed_http_threads(conn, cursor, Some(&checkpoint), unchanged, self.new_threads);
+            let mut occupied = HashSet::new();
+            let history = ledger.codex_timing_events(
+                self.scope,
+                affected.as_ref(),
+                &batch.events.iter().map(|e| e.id.as_str()).collect(),
+                &batch.replaced_paths.iter().map(String::as_str).collect(),
+                &mut occupied,
+            )?;
+            let events: Vec<_> = history.iter().chain(&batch.events).collect();
+            let timings = match_http_response_timings(conn, &events, occupied)?;
+            Ok(Some(LogChanges {
+                snapshots,
+                checkpoint,
+                history,
+                timings,
+            }))
+        })
+    }
+}
+
+struct LogChanges {
+    snapshots: Vec<QuotaSnapshot>,
+    checkpoint: ScanCheckpoint,
+    history: Vec<UsageEvent>,
+    timings: Vec<(usize, i64)>,
+}
+
+impl LogChanges {
+    fn apply(mut self, batch: &mut ScanBatch) {
+        let history_len = self.history.len();
+        for (idx, received) in self.timings {
+            let event = if idx < history_len {
+                &mut self.history[idx]
+            } else {
+                &mut batch.events[idx - history_len]
+            };
+            event.response_received_at_ms = Some(received);
+        }
+        batch.events.extend(
+            self.history
+                .into_iter()
+                .filter(|ev| ev.response_received_at_ms.is_some()),
+        );
+        batch.snapshots.extend(self.snapshots);
+        batch.checkpoints.push(self.checkpoint);
+    }
+}
 
 pub struct CodexProvider {
     pub(crate) deferred_logs_ms: Option<i64>,
+    log_retry: Option<LogRetry>,
     codex_home: PathBuf,
     scope: String,
     file_recheck: FileRecheck,
@@ -1970,6 +2047,7 @@ impl CodexProvider {
             scope,
             file_recheck: FileRecheck::default(),
             deferred_logs_ms: None,
+            log_retry: None,
             #[cfg(test)]
             pre_scan_hook: None,
             #[cfg(test)]
@@ -2037,6 +2115,7 @@ impl CodexProvider {
         let mut out = ProviderScanOutput::default();
         if !self.codex_home.exists() {
             self.deferred_logs_ms = None;
+            self.log_retry = None;
             return Ok(Some(out));
         }
 
@@ -2195,13 +2274,25 @@ impl CodexProvider {
             }
         }
 
-        // 2. Zero-write isolated temp copy of `logs_2.sqlite` (for both quota & late HTTP timing backfill)
-        let mut deferred_logs_ms = None;
+        // Stage all log-derived changes until the final source check passes.
+        // Rollouts can still commit while the optional log source is busy.
         let db_path = self.codex_home.join("logs_2.sqlite");
-        if let Some(fp) = logs2_fingerprint(&db_path) {
-            let meta = fs::symlink_metadata(&db_path)?;
-            let identity = file_identity(&db_path, &meta);
-            let mtime_ms = file_mtime_ms(&meta);
+        let mut deferred_logs_ms = None;
+        let missing = matches!(
+            fs::symlink_metadata(&db_path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if missing {
+            self.log_retry = None;
+        } else if let Some(retry) = self
+            .log_retry
+            .as_ref()
+            .filter(|r| automatic && now_ms < r.after_ms && now_ms >= r.after_ms - r.delay_ms)
+        {
+            deferred_logs_ms = Some(retry.after_ms);
+            out.diagnostics.warnings.push(retry.warning.clone());
+        }
+        if !missing || !batch.events.is_empty() {
             let cp_key = format!(
                 "cdx:{}:logs2:{}",
                 self.scope,
@@ -2210,14 +2301,8 @@ impl CodexProvider {
             let prev_cp = ledger.get_checkpoint(&cp_key)?;
             let prev_cursor: Option<LogsDbCursor> = prev_cp
                 .as_ref()
-                .filter(|cp| cp.file_identity == identity)
                 .and_then(|cp| cp.parser_state_json.as_deref())
                 .and_then(|s| serde_json::from_str(s).ok());
-
-            let fp_unchanged = prev_cursor
-                .as_ref()
-                .is_some_and(|c| !c.fingerprint.is_empty() && c.fingerprint == fp);
-
             let new_threads: BTreeSet<_> = batch
                 .events
                 .iter()
@@ -2228,89 +2313,43 @@ impl CodexProvider {
                 })
                 .map(|e| e.session_id.clone())
                 .collect();
-            // Anchor the deadline to the last committed copy, never to the latest
-            // notification. A busy WAL cannot keep pushing the scan into the future.
-            let needs_logs = !fp_unchanged
-                || !new_threads.is_empty()
-                || prev_cursor
-                    .as_ref()
-                    .is_some_and(|c| !c.pending_threads.is_empty());
-            let defer_until = prev_cp
-                .as_ref()
-                .filter(|cp| {
-                    automatic && needs_logs && prev_cursor.is_some() && cp.updated_at_ms <= now_ms
-                })
-                .map(|cp| cp.updated_at_ms.saturating_add(LOGS_COPY_INTERVAL_MS))
-                .filter(|deadline| *deadline > now_ms);
-            let mut logs_committed = false;
-            if let Some(deadline) = defer_until {
-                deferred_logs_ms = Some(deadline);
-            } else if needs_logs {
-                match open_logs_sqlite_isolated_copy(&db_path) {
-                    Ok(Some(temp_db)) => {
-                        let qres = read_structured_quota_from_conn(
-                            temp_db.conn(),
-                            &self.scope,
-                            &cp_key,
-                            &identity,
-                            &fp,
-                            mtime_ms,
-                            prev_cursor.as_ref(),
-                            now_ms,
-                        );
-                        if let Some(w) = qres.warning {
-                            out.diagnostics.warnings.push(w);
-                        }
-                        batch.snapshots.extend(qres.snapshots);
-                        let affected = changed_http_threads(
-                            temp_db.conn(),
-                            prev_cursor.as_ref(),
-                            qres.checkpoint.as_ref(),
-                            fp_unchanged,
-                            &new_threads,
-                        );
-                        if let Some(cp) = qres.checkpoint {
-                            logs_committed = true;
-                            batch.checkpoints.push(cp);
-                        }
 
-                        let mut occupied = HashSet::new();
-                        let mut pending = ledger.codex_timing_events(
-                            &self.scope,
-                            affected.as_ref(),
-                            &batch.events.iter().map(|e| e.id.as_str()).collect(),
-                            &batch.replaced_paths.iter().map(String::as_str).collect(),
-                            &mut occupied,
-                        )?;
-                        // Match old and new candidates together to reject ambiguous responses.
-                        let history_len = pending.len();
-                        pending.append(&mut batch.events);
-                        enrich_http_response_timings_from_conn(
-                            temp_db.conn(),
-                            &mut pending,
-                            occupied,
-                        );
-                        batch.events.extend(pending.drain(history_len..));
-                        batch.events.extend(
-                            pending
-                                .into_iter()
-                                .filter(|e| e.response_received_at_ms.is_some()),
-                        );
-                        drop(temp_db);
+            if !missing && deferred_logs_ms.is_none() {
+                let scan = LogScan {
+                    path: &db_path,
+                    scope: &self.scope,
+                    key: &cp_key,
+                    previous: prev_cp.as_ref().zip(prev_cursor.as_ref()),
+                    new_threads: &new_threads,
+                    now_ms,
+                };
+                match scan.collect(ledger, &batch, automatic, &mut deferred_logs_ms) {
+                    Ok(changes) => {
+                        self.log_retry = None;
+                        if let Some(changes) = changes {
+                            changes.apply(&mut batch);
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        out.diagnostics
-                            .warnings
-                            .push(format!("无法只读复制 logs_2.sqlite：{e}"));
+                    Err(error) => {
+                        let delay_ms = self
+                            .log_retry
+                            .as_ref()
+                            .map_or(5_000, |retry| (retry.delay_ms * 2).min(300_000));
+                        let after_ms = now_ms.saturating_add(delay_ms);
+                        let warning = format!("无法只读采集 logs_2.sqlite：{error:#}");
+                        out.diagnostics.warnings.push(warning.clone());
+                        self.log_retry = Some(LogRetry {
+                            after_ms,
+                            delay_ms,
+                            warning,
+                        });
+                        deferred_logs_ms = Some(after_ms);
                     }
                 }
             }
-            // Also preserve candidates across a failed isolated copy. A later
-            // append in a different session may be the only retry notification.
-            if !logs_committed && !new_threads.is_empty() {
-                // A rollout can arrive after its log. Commit pending thread ids
-                // alongside the rollout without advancing the log cursor or time.
+            // Commit pending thread ids with the rollout, without advancing
+            // the log cursor. A restart must not lose a late timing match.
+            if (missing || deferred_logs_ms.is_some()) && !new_threads.is_empty() {
                 if let (Some(mut cp), Some(mut cursor)) = (prev_cp, prev_cursor) {
                     let old_len = cursor.pending_threads.len();
                     cursor.pending_threads.extend(new_threads);
@@ -2532,6 +2571,64 @@ mod tests {
     use super::*;
     use std::time::{Duration as StdDuration, SystemTime};
     use tempfile::tempdir;
+
+    #[test]
+    fn log_change_mid_scan_discards_results_and_releases_view() {
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("logs_2.sqlite");
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE logs(id INTEGER PRIMARY KEY);")
+            .unwrap();
+        let stamp = logs2_fingerprint(&db).unwrap();
+        let count = |conn: &Connection| -> Result<i64> {
+            Ok(conn.query_row("SELECT COUNT(*) FROM logs", [], |row| row.get(0))?)
+        };
+        let result = query_stable_logs(&db, &stamp, false, |conn| {
+            let rows = count(conn)?;
+            writer.execute("INSERT INTO logs VALUES (1)", [])?;
+            Ok(rows)
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("查询期间日志已变化"));
+        let stamp = logs2_fingerprint(&db).unwrap();
+        assert_eq!(query_stable_logs(&db, &stamp, false, count).unwrap(), 1);
+    }
+
+    #[test]
+    fn failed_log_reads_back_off_then_recover_without_another_notification() {
+        let temp = tempdir().unwrap();
+        let db = temp.path().join("logs_2.sqlite");
+        let writer = Connection::open(db).unwrap();
+        let mut provider = CodexProvider::with_home(temp.path().to_owned());
+        let mut ledger = Ledger::open_in_memory().unwrap();
+        let now = 1_796_025_800_000;
+        for (offset, next) in [(0, 5_000), (5_000, 15_000)] {
+            let out = provider
+                .collect_automatic(&mut ledger, now + offset)
+                .unwrap();
+            assert!(!out.diagnostics.warnings.is_empty());
+            assert_eq!(provider.deferred_logs_ms, Some(now + next));
+        }
+        writer
+            .execute_batch(
+                "CREATE TABLE logs(id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER,
+             thread_id TEXT, target TEXT, feedback_log_body TEXT);",
+            )
+            .unwrap();
+        provider
+            .collect_automatic(&mut ledger, now + 14_999)
+            .unwrap();
+        assert_eq!(provider.deferred_logs_ms, Some(now + 15_000));
+        let out = provider
+            .collect_automatic(&mut ledger, now + 15_000)
+            .unwrap();
+        assert!(out.diagnostics.warnings.is_empty());
+        assert_eq!(provider.deferred_logs_ms, None);
+        assert!(provider.log_retry.is_none());
+    }
 
     #[test]
     fn missing_home_cancels_deferred_log_scan() {
