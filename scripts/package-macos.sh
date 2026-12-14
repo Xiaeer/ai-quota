@@ -36,8 +36,9 @@ trap 'rm -rf -- "$work"' EXIT
 # Use Cargo's unit separator so spaces in checkout and home paths are safe.
 flags=("--remap-path-prefix=$HOME=/home/builder"
        "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+       "--remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup"
        "--remap-path-prefix=$root=/ai-quota")
-export CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; echo "${flags[*]}")"
+export CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; printf '%s' "${flags[*]}")"
 
 iconset="$work/AppIcon.iconset"
 mkdir "$iconset"
@@ -58,6 +59,14 @@ if [[ "$sign_identity" != "-" ]]; then
     sign_flags+=(--options runtime --timestamp)
 fi
 
+runtime_shaders=0
+build_binaries() {
+    if [[ "$runtime_shaders" == 1 ]]; then
+        set -- "$@" --features gpui/runtime_shaders
+    fi
+    cargo build --locked --release --target "$target" -p quota-gpui -p quota-cli "$@"
+}
+
 build_edition() {
     local edition="$1"
     shift
@@ -65,7 +74,20 @@ build_edition() {
     local app="$disk/AI Quota.app"
     local bin="$app/Contents/MacOS"
     local image="AI Quota_${version}_${arch}_${edition}.dmg"
-    cargo build --locked --release --target "$target" -p quota-gpui -p quota-cli "$@"
+    build_binaries "$@"
+    # GPUI embeds a metallib built with -gline-tables-only. rustc's remap
+    # flags cannot rewrite paths recorded by the separate Metal compiler.
+    # Only a host-only path finding is eligible for one source-shader retry.
+    node scripts/check-macos-paths.mjs "$release" || {
+        local status=$?
+        if [[ "$status" != 2 || "$runtime_shaders" == 1 ]]; then
+            return "$status"
+        fi
+        echo "将使用 GPUI 运行时着色器重建 $edition，并重新检查路径。" >&2
+        runtime_shaders=1
+        build_binaries "$@"
+        node scripts/check-macos-paths.mjs "$release"
+    }
     mkdir -p "$bin" "$app/Contents/Resources"
     cp "$release/ai-quota-gpui" "$release/ai-quota-cli" "$bin/"
     cp "$work/AppIcon.icns" "$app/Contents/Resources/"
@@ -96,6 +118,7 @@ PLIST
     lipo "$bin/ai-quota-cli" -verify_arch "$arch"
     lipo "$bin/ai-quota-gpui" -verify_arch "$arch"
     [[ "$("$bin/ai-quota-cli" --version)" == "ai-quota-cli $version" ]]
+    node scripts/check-macos-paths.mjs "$bin"
     node - "$edition" "$bin" <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
@@ -106,12 +129,6 @@ const host = fs.readFileSync(path.join(bin, "ai-quota-gpui"));
 if (host.includes(web) !== full || host.includes("AI Quota · 主面板") !== full ||
     !host.includes("ai-quota-popover-root") || !host.includes("ai-quota-pill-root")) {
   throw new Error("桌面组件校验失败 " + edition);
-}
-for (const file of fs.readdirSync(bin)) {
-  const data = fs.readFileSync(path.join(bin, file));
-  if (data.includes(process.cwd()) || data.includes(process.env.HOME) || data.includes("/Users/")) {
-    throw new Error(file + " 仍包含本机路径");
-  }
 }
 NODE
 
