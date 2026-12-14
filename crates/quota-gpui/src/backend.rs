@@ -121,25 +121,27 @@ impl Backend {
         let (web, web_rx) = mpsc::unbounded_channel();
         let (refresh, refresh_rx) = mpsc::unbounded_channel();
         let (rpc, rpc_rx) = mpsc::unbounded_channel();
-        let web_manager = Arc::new(AsyncMutex::new(WebState {
-            manager: WebServerManager::default(),
-            port: config.web_server.port,
-        }));
         let settings = SettingsWriter::start(hub.clone(), config, event_tx.clone());
-        if config.web_server.enabled {
-            web.send(WebRequest::Start)
-                .expect("WebUI receiver just created");
-        }
         start_snapshots(hub.clone(), event_tx.clone());
         start_alerts(hub.clone());
         tokio::spawn(refresh_worker(hub.clone(), refresh_rx, event_tx.clone()));
-        tokio::spawn(web_worker(
-            hub.clone(),
-            Arc::clone(&web_manager),
-            web_rx,
-            event_tx.clone(),
-        ));
-        tokio::spawn(rpc_worker(hub, web_manager, rpc_rx, event_tx.clone()));
+        if crate::WITH_PANELS {
+            let web_manager = Arc::new(AsyncMutex::new(WebState {
+                manager: WebServerManager::default(),
+                port: config.web_server.port,
+            }));
+            if config.web_server.enabled {
+                web.send(WebRequest::Start)
+                    .expect("WebUI receiver just created");
+            }
+            tokio::spawn(web_worker(
+                hub.clone(),
+                Arc::clone(&web_manager),
+                web_rx,
+                event_tx.clone(),
+            ));
+            tokio::spawn(rpc_worker(hub, web_manager, rpc_rx, event_tx.clone()));
+        }
         tokio::spawn(countdown(event_tx.clone()));
         tokio::spawn(watch_fullscreen(event_tx.clone()));
         Self {

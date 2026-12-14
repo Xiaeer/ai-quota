@@ -8,9 +8,9 @@
 
 - **单一 Rust 核心 (`crates/quota-core`)**：事件驱动增量监听（`750ms` 防抖 + `5s` 最小间隔 + `30s` 空闲兜底）、统一 SQLite 持久化账本（`~/.ai-quota/ledger.sqlite`）、声明式历史分段定价、四维决策引擎。
 - **独立极速原生 CLI (`crates/quota-cli`)**：毫秒级冷启动承接 Antigravity 官方 `statusLine` 高频钩子，支持 `--once` / `--json` / 官方价格页 Diff 检查。
-- **Windows 原生桌面端 (`crates/quota-gpui`)** 使用 GPUI 渲染悬浮胶囊、快查弹窗和主面板，支持系统托盘、全局热键（`Alt+Shift+Q`）、吸边和全屏避让。右键胶囊或托盘图标可切换主题、启用本地只读 WebUI 并在默认浏览器打开大盘。WebUI 默认关闭，仅监听 `127.0.0.1`。
+- **Windows 原生桌面端 (`crates/quota-gpui`)** 提供轻量版和完整版。两版都用 GPUI 渲染悬浮胶囊和快查弹窗，支持系统托盘、全局热键（`Alt+Shift+Q`）、吸边和全屏避让。完整版另含原生主面板和可选的本地只读 WebUI。WebUI 默认关闭，仅监听 `127.0.0.1`。
 
-鼠标停在胶囊上片刻即可预览快查。移入弹窗后可按 `R` 刷新、按 `Esc` 关闭。鼠标移出两个窗口后，悬停打开的弹窗会收起。在大盘「价格表与设置」中关闭「鼠标悬停时打开快查弹窗」并保存即可改用单击。
+鼠标停在胶囊上片刻即可预览快查。移入弹窗后可按 `R` 刷新、按 `Esc` 关闭。鼠标移出两个窗口后，悬停打开的弹窗会收起。右键胶囊或托盘图标可切换主题、关闭「悬浮胶囊自动弹出快查」改用单击。
 
 <img src="docs/screenshots/quick-view.gif" alt="鼠标悬停在胶囊上展开快查弹窗，移开后收起" width="420">
 
@@ -23,7 +23,7 @@
 
 ## 窗口内存管理
 
-在 Windows 原生主面板打开「价格表与设置」，找到「窗口内存管理」。主面板和快查首次打开时才创建窗口。隐藏后，在选定时间内重开会复用窗口。到期后释放窗口资源，在同一进程内重开仍保留页面状态和未保存的设置草稿。
+在完整版的原生主面板打开「价格表与设置」，找到「窗口内存管理」。主面板和快查首次打开时才创建窗口。隐藏后，在选定时间内重开会复用窗口。到期后释放窗口资源，在同一进程内重开仍保留页面状态和未保存的设置草稿。
 
 | 窗口 | 默认值 | 可选延迟 |
 | --- | --- | --- |
@@ -54,21 +54,34 @@ outputPerM = 24.0
 
 ## Windows x64 原生安装包
 
+运行安装程序，在「选择安装版本」页选择需要的功能。
+
+| 版本 | 安装内容 |
+| --- | --- |
+| 轻量版 | 胶囊、快查、托盘菜单和 CLI。保留主题、开机启动、手动刷新等常用操作，不含原生主面板、高级设置页或 WebUI。 |
+| 完整版 | 包含轻量版的全部功能，另有原生主面板、价格表与设置，可右键胶囊或托盘图标启用 WebUI 并在浏览器打开。 |
+
+首次安装或从没有版本选项的旧版升级时，默认选择完整版。之后升级会沿用上次选择。重新运行安装程序并选择原目录即可切换，保留配置和账本。轻量版会保留已有 WebUI 设置，但不会启动服务。换回完整版后该设置恢复生效。
+
+静默安装时，`/S /LITE` 和 `/S /FULL` 分别指定轻量版和完整版，单独使用 `/S` 沿用默认选择。
+
+安装完成页可勾选「创建桌面快捷方式」，默认不勾选。开始菜单始终提供程序入口。覆盖安装会保留已有的桌面快捷方式，静默安装不会新建桌面快捷方式。
+
+若 AI Quota 或 CLI 正在运行，安装器会询问是否结束对应进程并继续。请先保存更改，或选择取消后自行退出。静默安装遇到占用会停止。安装器识别到旧版注册信息后会移除 `ai-quota-desktop.exe`，更新快捷方式和指向该程序的开机启动项。配置和账本继续保存在 `~/.ai-quota/`，系统中已有的 WebView2 不受影响。
+
+### 从源码打包
+
 在仓库根目录用 PowerShell 打包。构建机需要 Rust MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK、Node.js 22、NSIS 3 和 7-Zip。脚本支持从 PATH 或默认安装目录查找 NSIS 和 7-Zip，也能复用此前 Tauri 下载的 NSIS。
 
 ```powershell
 # 首次构建或前端依赖变动时执行
 npm.cmd --prefix ui ci
 
-# 编译原生桌面端和 CLI，生成并校验 NSIS 安装包
+# 编译两种原生桌面端和 CLI，生成并校验一个 NSIS 安装包
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 ```
 
-安装包位于 `target\public-nsis\x86_64-pc-windows-msvc\release\bundle\nsis\AI Quota_<版本号>_x64-setup.exe`。脚本从 Cargo 读取版本号，检查运行依赖，并解包校验 `ai-quota-gpui.exe` 和 `ai-quota-cli.exe` 与本次构建产物一致。安装后两个程序位于同一目录。可选 WebUI 的静态资源内嵌在主程序中，用户无需安装 Node.js 或 WebView2。
-
-安装完成页可勾选「创建桌面快捷方式」，默认不勾选。开始菜单始终提供程序入口。覆盖安装会保留已有的桌面快捷方式，静默安装不会新建桌面快捷方式。
-
-升级时请选择原安装目录。若 AI Quota 或 CLI 正在运行，安装器会询问是否结束对应进程并继续。请先保存更改，或选择取消后自行退出。静默安装遇到占用会停止。安装器识别到旧版注册信息后会移除 `ai-quota-desktop.exe`，更新快捷方式和指向该程序的开机启动项。配置和账本继续保存在 `~/.ai-quota/`，系统中已有的 WebView2 不受影响。
+安装包位于 `target\public-nsis\x86_64-pc-windows-msvc\release\bundle\nsis\AI Quota_<版本号>_x64-setup.exe`。脚本从 Cargo 读取版本号，检查运行依赖，并解包校验 `ai-quota-gpui.exe` 和 `ai-quota-cli.exe` 与本次构建产物一致。仅安装所选版本的主程序和共用的 CLI。Antigravity 的 `statusLine` 钩子依赖 CLI 采集额度。只有完整版内嵌 WebUI 资源，两版均无需安装 Node.js 或 WebView2。
 
 ## 开发与构建命令
 
@@ -98,6 +111,8 @@ cargo build --release -p quota-cli
 # 4. 运行 Windows 原生端
 # Cargo 会检查 WebUI 源码和产物指纹，按需重新构建 ui/dist。
 cargo run --release -p quota-gpui
+# 只运行轻量版时使用以下命令
+cargo run --release -p quota-gpui --no-default-features
 ```
 
 旧版 Tauri 桌面端源码保留在 `crates/quota-desktop`，仍参与 `--workspace` 全量测试。仅维护旧版时使用 `npx --prefix ui tauri dev` 或 `npx --prefix ui tauri build`。原生发布脚本只构建 GPUI 桌面端、CLI 和它们的依赖。

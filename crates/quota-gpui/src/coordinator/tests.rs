@@ -79,6 +79,38 @@ async fn deferred_watch_hub_delivers_fast_snapshot_and_updates_pill_position() {
     );
 }
 
+#[cfg(not(feature = "panels"))]
+#[tokio::test]
+async fn lite_keeps_web_preference_without_starting_panel_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.antigravity.enabled = false;
+    cfg.codex.enabled = false;
+    cfg.web_server.enabled = true;
+    cfg.web_server.port = 0;
+    let engine = QuotaEngine::new(
+        cfg.clone(),
+        dir.path().join("config.toml"),
+        dir.path().join("pricing.fetched.toml"),
+        Ledger::open_in_memory().unwrap(),
+    )
+    .unwrap();
+    let mut backend = Backend::start(WatchHub::start_deferred(engine).unwrap(), &cfg);
+    assert!(backend.web.is_closed());
+    assert!(backend.rpc.is_closed());
+    let (commands, _) = mpsc::unbounded_channel();
+    let store = QuotaStore::new(cfg, commands);
+    assert!(store.config.web_server.enabled);
+    assert!(!store.web_status.running);
+    assert!(!store.writes_pending());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(backend.events.recv().await.unwrap(), AppEvent::Snapshot(_)) {}
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "panels")]
 #[tokio::test]
 async fn queued_web_toggles_follow_live_status_and_reject_open_after_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -214,6 +246,7 @@ async fn failed_write_can_retry_and_only_the_latest_revision_finishes_saving() {
     assert!(saved.web_server.enabled);
 }
 
+#[cfg(feature = "panels")]
 #[tokio::test]
 async fn panel_rpc_saves_full_config_merges_and_mutates_pricing_overrides() {
     use quota_core::model::{ProviderId, SessionRequestsQuery};
@@ -806,7 +839,9 @@ fn gpui_windows_lifecycle_smoke() {
                 let (ready, measured, resizes) = cx
                     .read_entity(&store, |s, _| {
                         (
-                            s.snapshot.is_some() && s.web_status.running && s.popover_visible,
+                            s.snapshot.is_some()
+                                && s.web_status.running == crate::WITH_PANELS
+                                && s.popover_visible,
                             s.measured_popover_height,
                             s.resize_count,
                         )
@@ -841,6 +876,30 @@ fn gpui_windows_lifecycle_smoke() {
                 cx.background_executor()
                     .timer(Duration::from_millis(260))
                     .await;
+                if !crate::WITH_PANELS {
+                    let blocked = cx
+                        .read_entity(&store, |s, cx| {
+                            !s.main_panel_visible
+                                && !s.writes_pending()
+                                && cx.windows()
+                                    .iter()
+                                    .all(|w| w.downcast::<MainPanelView>().is_none())
+                        })
+                        .unwrap();
+                    report
+                        .send((
+                            ready,
+                            measured,
+                            resizes,
+                            pill_bounds,
+                            popover,
+                            taskbar_ok && blocked,
+                            Instant::now(),
+                        ))
+                        .unwrap();
+                    commands.send(HostCommand::Quit).unwrap();
+                    return;
+                }
                 let panel_opened = cx
                     .read_entity(&store, |s, _| s.main_panel_visible && !s.popover_visible)
                     .unwrap();
@@ -956,6 +1015,10 @@ fn gpui_windows_lifecycle_smoke() {
     assert!(measured.is_some_and(|h| (400.0..=740.0).contains(&h)));
     assert!(resizes <= 2);
     assert_eq!(popover.0.overlap_area(pill.0), 0);
+    if !crate::WITH_PANELS {
+        rt.shutdown_timeout(Duration::from_millis(350));
+        return;
+    }
     let (saved, _) = quota_core::load_config(Some(&cfg_path)).unwrap();
     assert_eq!(saved.desktop.theme, "light");
     assert!(!saved.web_server.enabled);

@@ -18,8 +18,7 @@ pub struct TrayHost {
     item_pill_tps: CheckMenuItem,
     item_pill_hover: CheckMenuItem,
     item_autostart: CheckMenuItem,
-    item_web: CheckMenuItem,
-    item_open_web: MenuItem,
+    web_items: Option<(CheckMenuItem, MenuItem)>,
     item_theme: MenuItem,
     hotkey_manager: Option<GlobalHotKeyManager>,
     active_hotkey: Option<HotKey>,
@@ -30,7 +29,6 @@ impl TrayHost {
         let icon = load_tray_icon()?;
         let autostart = crate::win32::is_autostart_enabled().unwrap_or(config.desktop.autostart);
 
-        let item_main_panel = MenuItem::with_id("main-panel", "打开主面板", true, None);
         let item_popover = MenuItem::with_id(
             "popover",
             popover_menu_label(&config.desktop.global_hotkey),
@@ -58,21 +56,14 @@ impl TrayHost {
         let item_theme =
             MenuItem::with_id("theme", theme_menu_label(&config.desktop.theme), true, None);
         let item_refresh = MenuItem::with_id("refresh", "立即刷新本地日志", true, None);
-        let sep_web = PredefinedMenuItem::separator();
-        let item_web = CheckMenuItem::with_id(
-            "web",
-            "启用本地只读 WebUI (127.0.0.1)",
-            !config.web_server.enabled,
-            config.web_server.enabled,
-            None,
-        );
-        let item_open_web = MenuItem::with_id("open-web", "在浏览器打开只读面板", false, None);
         let sep = PredefinedMenuItem::separator();
         let item_quit = MenuItem::with_id("quit", "退出 AI Quota (GPUI)", true, None);
 
         let menu = Menu::new();
+        if crate::WITH_PANELS {
+            menu.append(&MenuItem::with_id("main-panel", "打开主面板", true, None))?;
+        }
         menu.append_items(&[
-            &item_main_panel,
             &item_popover,
             &item_pill,
             &item_pill_tps,
@@ -80,12 +71,22 @@ impl TrayHost {
             &item_autostart,
             &item_theme,
             &item_refresh,
-            &sep_web,
-            &item_web,
-            &item_open_web,
-            &sep,
-            &item_quit,
         ])?;
+        let web_items = if crate::WITH_PANELS {
+            let toggle = CheckMenuItem::with_id(
+                "web",
+                "启用本地只读 WebUI (127.0.0.1)",
+                !config.web_server.enabled,
+                config.web_server.enabled,
+                None,
+            );
+            let open = MenuItem::with_id("open-web", "在浏览器打开只读面板", false, None);
+            menu.append_items(&[&PredefinedMenuItem::separator(), &toggle, &open])?;
+            Some((toggle, open))
+        } else {
+            None
+        };
+        menu.append_items(&[&sep, &item_quit])?;
 
         let tx_tray = tx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -163,8 +164,7 @@ impl TrayHost {
             item_pill_tps,
             item_pill_hover,
             item_autostart,
-            item_web,
-            item_open_web,
+            web_items,
             item_theme,
             hotkey_manager,
             active_hotkey: None,
@@ -177,7 +177,6 @@ impl TrayHost {
 
     pub fn sync_menu(&self, store: &QuotaStore) {
         let config = &store.config;
-        let web = &store.web_status;
         self.item_popover
             .set_text(popover_menu_label(&config.desktop.global_hotkey));
         self.item_pill.set_checked(config.desktop.show_pill);
@@ -188,15 +187,16 @@ impl TrayHost {
         self.item_autostart.set_checked(store.autostart_enabled);
         self.item_theme
             .set_text(theme_menu_label(&config.desktop.theme));
-        self.item_web.set_enabled(store.web_pending == 0);
-        self.item_web.set_checked(web.running);
-        self.item_open_web
-            .set_enabled(store.web_pending == 0 && web.running && web.url.is_some());
-        if let Some(url) = &web.url {
-            self.item_open_web
-                .set_text(format!("在浏览器打开只读面板 ({url})"));
-        } else {
-            self.item_open_web.set_text("在浏览器打开只读面板");
+        if let Some((toggle, open)) = &self.web_items {
+            let web = &store.web_status;
+            toggle.set_enabled(store.web_pending == 0);
+            toggle.set_checked(web.running);
+            open.set_enabled(store.web_pending == 0 && web.running && web.url.is_some());
+            if let Some(url) = &web.url {
+                open.set_text(format!("在浏览器打开只读面板 ({url})"));
+            } else {
+                open.set_text("在浏览器打开只读面板");
+            }
         }
     }
 

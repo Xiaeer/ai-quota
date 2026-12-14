@@ -200,7 +200,6 @@ impl Render for PopoverView {
         let store_for_focus = self.store.clone();
         let store_for_refresh = self.store.clone();
         let store_for_theme = self.store.clone();
-        let store_for_panel = self.store.clone();
         let tx_resize = store.tx.clone();
         let heights_header = Rc::clone(&self.heights);
         let heights_content = Rc::clone(&self.heights);
@@ -305,13 +304,16 @@ impl Render for PopoverView {
                     })
                     .child(if refreshing { "刷新中" } else { "刷新" }),
             )
-            .child(
-                btn_base("btn-panel", palette)
-                    .on_click(move |_, _, cx| {
-                        store_for_panel.read(cx).send(HostCommand::OpenMainPanel);
-                    })
-                    .child("面板 ↗"),
-            );
+            .when(crate::WITH_PANELS, |actions| {
+                let store_for_panel = self.store.clone();
+                actions.child(
+                    btn_base("btn-panel", palette)
+                        .on_click(move |_, _, cx| {
+                            store_for_panel.read(cx).send(HostCommand::OpenMainPanel);
+                        })
+                        .child("面板 ↗"),
+                )
+            });
 
         let mut header = div()
             .relative()

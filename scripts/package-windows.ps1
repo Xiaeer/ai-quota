@@ -96,9 +96,10 @@ function runArchiveCommand(args) {
 const listing = runArchiveCommand(["l", "-slt", "-sccUTF-8", "--", installer]).toString("utf8");
 const contents = listing.split(/\r?\n----------\r?\n/)[1] ?? "";
 const entries = [...contents.matchAll(/^Path = (.+)\r?$/gm)].map(match => match[1].trimEnd());
-const requiredExecutables = ["ai-quota-gpui.exe", "ai-quota-cli.exe"];
+const app = "ai-quota-gpui.exe";
+const cli = "ai-quota-cli.exe";
 const payload = entries.filter(entry => !entry.startsWith("$PLUGINSDIR\\"));
-if (payload.length !== requiredExecutables.length || !requiredExecutables.every(file => payload.includes(file))) {
+if (payload.length !== 3 || payload.filter(file => file === app).length !== 2 || !payload.includes(cli)) {
   throw new Error("Unexpected installer payload: " + payload.join(", "));
 }
 if (entries.some(entry => /webview2|ai-quota-desktop/i.test(entry))) {
@@ -107,18 +108,38 @@ if (entries.some(entry => /webview2|ai-quota-desktop/i.test(entry))) {
 checkPaths("NSIS installer", fs.readFileSync(installer));
 checkPaths("NSIS entry names", Buffer.from(entries.join("\n")));
 
+// 7-Zip streams duplicate names in archive order. Only one of these
+// executables is extracted by NSIS, always under the same installed name.
+const hosts = runArchiveCommand(["e", "-so", "-spd", "--", installer, app]);
+const webIndex = fs.readFileSync(path.join("ui", "dist", "index.html"));
+let offset = 0;
+for (const edition of ["lite", "full"]) {
+  const expected = fs.readFileSync(path.join(releaseDir, edition === "lite" ? "lite" : "", app));
+  const bytes = hosts.subarray(offset, offset + expected.length);
+  if (!bytes.equals(expected)) throw new Error("Wrong packaged desktop executable for " + edition);
+  offset += bytes.length;
+  const full = edition === "full";
+  if (bytes.includes(webIndex) !== full || bytes.includes("AI Quota \u00b7 \u4e3b\u9762\u677f") !== full
+      || !bytes.includes("ai-quota-popover-root") || !bytes.includes("ai-quota-pill-root")) {
+    throw new Error("Unexpected UI content in " + edition + " desktop executable.");
+  }
+  checkPaths(edition + " " + app, bytes);
+  console.log("Verified " + edition + " desktop: " + bytes.length + " bytes.");
+}
+if (offset !== hosts.length) throw new Error("Unexpected trailing desktop payload.");
+
 for (const [index, entry] of entries.entries()) {
-  const label = requiredExecutables.includes(entry) ? entry : "NSIS resource " + (index + 1);
+  if (entry === app) continue;
+  const label = entry === cli ? entry : "NSIS resource " + (index + 1);
   const bytes = runArchiveCommand(["e", "-so", "-spd", "--", installer, entry]);
   if (!bytes.length || (/\.(exe|dll)$/i.test(entry) && bytes.subarray(0, 2).toString() !== "MZ")) {
     throw new Error("Could not inspect " + label + ".");
   }
-  if (requiredExecutables.includes(entry) && !bytes.equals(fs.readFileSync(path.join(releaseDir, entry)))) {
-    throw new Error("Packaged binary differs from the native release build: " + entry);
+  if (entry === cli && !bytes.equals(fs.readFileSync(path.join(releaseDir, cli)))) {
+    throw new Error("Packaged CLI differs from the release build.");
   }
   checkPaths(label, bytes);
 }
-console.log("Verified native payload: " + payload.join(", "));
 console.log("Local path check passed for the installer and all " + entries.length + " packaged files.");
 '@
 
@@ -146,17 +167,33 @@ try {
     $legacy = $dependencies -match '^(quota-desktop|tauri|tauri-runtime\S*|wry|webview2\S*) v'
     if ($legacy) { throw "Unexpected desktop runtime dependencies: $legacy" }
 
+    # Stage the light build first. Restore the default full executable at the
+    # normal Cargo output path so the published build and shortcuts stay stable.
+    $liteDir = Join-Path $releaseDir 'lite'
+    New-Item -ItemType Directory -Path $liteDir -Force | Out-Null
+    & cargo build --release --locked --target $targetTriple -p quota-gpui --no-default-features
+    if ($LASTEXITCODE -ne 0) { throw "Light build failed with exit code $LASTEXITCODE." }
+    Copy-Item -LiteralPath (Join-Path $releaseDir 'ai-quota-gpui.exe') -Destination $liteDir -Force
     & cargo build --release --locked --target $targetTriple @packages
     if ($LASTEXITCODE -ne 0) { throw "Native build failed with exit code $LASTEXITCODE." }
 
     $app = Get-Item -LiteralPath (Join-Path $releaseDir 'ai-quota-gpui.exe')
+    $liteApp = Get-Item -LiteralPath (Join-Path $liteDir 'ai-quota-gpui.exe')
+    if ($liteApp.VersionInfo.ProductVersion -ne $version) { throw "Expected light build version $version." }
     $cliVersion = & (Join-Path $releaseDir 'ai-quota-cli.exe') --version
     if ($LASTEXITCODE -ne 0 -or $app.VersionInfo.ProductVersion -ne $version -or $cliVersion -ne "ai-quota-cli $version") {
         throw "Expected the native app and CLI to both be version $version."
     }
 
     New-Item -Path $nsisDir -ItemType Directory -Force | Out-Null
-    & $makeNsis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DRELEASE_DIR=$releaseDir" "/DINSTALLER=$installerPath" $nsisScript
+    $defines = @(
+        "/DVERSION=$version"
+        "/DRELEASE_DIR=$releaseDir"
+        "/DINSTALLER=$installerPath"
+        "/DFULL_APP_KB=$([Math]::Ceiling($app.Length / 1KB))"
+        "/DLITE_APP_KB=$([Math]::Ceiling($liteApp.Length / 1KB))"
+    )
+    & $makeNsis /V2 /WX /INPUTCHARSET UTF8 @defines $nsisScript
     if ($LASTEXITCODE -ne 0) { throw "NSIS build failed with exit code $LASTEXITCODE." }
 
     $installer = (Get-Item -LiteralPath $installerPath).FullName

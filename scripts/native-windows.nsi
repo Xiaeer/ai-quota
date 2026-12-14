@@ -6,6 +6,8 @@ AllowSkipFiles off
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
+!include "nsDialogs.nsh"
 !include "x64.nsh"
 !include "Win\COM.nsh"
 !include "Win\RestartManager.nsh"
@@ -34,6 +36,7 @@ VIAddVersionKey "LegalCopyright" "AI Quota contributors"
 !define MUI_ICON "..\crates\quota-desktop\icons\icon.ico"
 !define MUI_UNICON "${MUI_ICON}"
 !define MUI_ABORTWARNING
+Page custom ChooseEdition SaveEdition
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP}"
@@ -51,6 +54,25 @@ VIAddVersionKey "LegalCopyright" "AI Quota contributors"
 Var BusyFile
 Var AppProcess
 Var DesktopTarget
+Var Edition
+Var CombinedSize
+Var FullRadio
+Var LiteRadio
+
+LangString ChooseEditionTitle ${LANG_SIMPCHINESE} "选择安装版本"
+LangString ChooseEditionTitle ${LANG_ENGLISH} "Choose your edition"
+LangString ChooseEditionHint ${LANG_SIMPCHINESE} "以后可重新运行安装程序切换版本，保留配置和历史用量。"
+LangString ChooseEditionHint ${LANG_ENGLISH} "Run setup again to switch editions and keep your settings and history."
+LangString FullTitle ${LANG_SIMPCHINESE} "完整版"
+LangString FullTitle ${LANG_ENGLISH} "Full"
+LangString FullInfo ${LANG_SIMPCHINESE} "胶囊、快查、原生主面板和高级设置。可按需启用浏览器 WebUI。"
+LangString FullInfo ${LANG_ENGLISH} "Floating pill, quick view, native dashboard and settings. Includes an optional local WebUI."
+LangString LiteTitle ${LANG_SIMPCHINESE} "轻量版"
+LangString LiteTitle ${LANG_ENGLISH} "Light"
+LangString LiteInfo ${LANG_SIMPCHINESE} "仅使用胶囊、快查和托盘菜单。不安装主面板或 WebUI。"
+LangString LiteInfo ${LANG_ENGLISH} "Floating pill, quick view and tray menu only. No dashboard or WebUI."
+LangString SharedInfo ${LANG_SIMPCHINESE} "两个版本都包含命令行工具，支持 Antigravity 额度采集。"
+LangString SharedInfo ${LANG_ENGLISH} "Both editions include the CLI for Antigravity quota collection."
 
 LangString CreateDesktop ${LANG_SIMPCHINESE} "创建桌面快捷方式"
 LangString CreateDesktop ${LANG_ENGLISH} "Create a desktop shortcut"
@@ -69,6 +91,63 @@ Function .onInit
     Abort
   ${EndIf}
   SetRegView 64
+  ; NSIS counts both embedded hosts. Cache the original total for Back/Next.
+  SectionGetSize 0 $CombinedSize
+  ; Existing installs without an edition are full. Silent upgrades keep the choice.
+  ReadRegStr $Edition HKCU "${APPKEY}" "Edition"
+  ${If} $Edition != "lite"
+    StrCpy $Edition "full"
+  ${EndIf}
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/LITE" $1
+  ${IfNot} ${Errors}
+    StrCpy $Edition "lite"
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "/FULL" $1
+  ${IfNot} ${Errors}
+    StrCpy $Edition "full"
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+Function ChooseEdition
+  !insertmacro MUI_HEADER_TEXT "$(ChooseEditionTitle)" "$(ChooseEditionHint)"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+
+  ${NSD_CreateFirstRadioButton} 0 5u 100% 14u "$(FullTitle)"
+  Pop $FullRadio
+  ${NSD_CreateLabel} 12u 21u -12u 26u "$(FullInfo)"
+  Pop $0
+  ${NSD_CreateAdditionalRadioButton} 0 52u 100% 14u "$(LiteTitle)"
+  Pop $LiteRadio
+  ${NSD_CreateLabel} 12u 68u -12u 26u "$(LiteInfo)"
+  Pop $0
+  ${NSD_CreateLabel} 0 112u 100% 23u "$(SharedInfo)"
+  Pop $0
+  ${If} $Edition == "lite"
+    ${NSD_Check} $LiteRadio
+  ${Else}
+    ${NSD_Check} $FullRadio
+  ${EndIf}
+  nsDialogs::Show
+FunctionEnd
+
+Function SaveEdition
+  ${NSD_GetState} $LiteRadio $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $Edition "lite"
+    IntOp $0 $CombinedSize - ${FULL_APP_KB}
+  ${Else}
+    StrCpy $Edition "full"
+    IntOp $0 $CombinedSize - ${LITE_APP_KB}
+  ${EndIf}
+  SectionSetSize 0 $0
 FunctionEnd
 
 ; Restart Manager can also report unrelated programs holding a file open.
@@ -227,7 +306,13 @@ Section "AI Quota"
   ${EndIf}
 
   SetOutPath "$INSTDIR"
-  File "${RELEASE_DIR}\${APP}"
+  ; Both branches intentionally use the same installed filename. Keep the
+  ; order in sync with package-windows.ps1's solid archive verification.
+  ${If} $Edition == "lite"
+    File "${RELEASE_DIR}\lite\${APP}"
+  ${Else}
+    File "${RELEASE_DIR}\${APP}"
+  ${EndIf}
   File "${RELEASE_DIR}\${CLI}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
@@ -255,6 +340,7 @@ Section "AI Quota"
 
   CreateShortCut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\${APP}"
   WriteRegStr HKCU "${APPKEY}" "" "$INSTDIR"
+  WriteRegStr HKCU "${APPKEY}" "Edition" "$Edition"
   WriteRegStr HKCU "${UNINSTALLKEY}" "MainBinaryName" "${APP}"
   WriteRegStr HKCU "${UNINSTALLKEY}" "DisplayName" "${PRODUCT}"
   WriteRegStr HKCU "${UNINSTALLKEY}" "DisplayVersion" "${VERSION}"

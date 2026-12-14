@@ -27,6 +27,10 @@ use quota_core::{QuotaEngine, WatchHub};
 use crate::assets::EmbeddedAssets;
 use crate::backend::Backend;
 
+// Compile-time choice. The release packager verifies that the light host
+// contains neither the main panel nor the embedded browser application.
+const WITH_PANELS: bool = cfg!(feature = "panels");
+
 fn log_path() -> PathBuf {
     std::env::temp_dir().join("ai-quota-gpui.log")
 }

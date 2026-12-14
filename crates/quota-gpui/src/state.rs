@@ -126,7 +126,7 @@ impl QuotaStore {
         let autostart = crate::win32::is_autostart_enabled().unwrap_or(config.desktop.autostart);
         Self {
             snapshot: None,
-            web_pending: usize::from(config.web_server.enabled),
+            web_pending: usize::from(crate::WITH_PANELS && config.web_server.enabled),
             save_error: None,
             config,
             config_revision: 1,

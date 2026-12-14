@@ -602,6 +602,14 @@ pub fn run(
                         quick_view.release_if_idle(cx, after_timeout);
                         main_panel.release_if_idle(cx, after_timeout);
                     }
+                    HostCommand::OpenMainPanel
+                    | HostCommand::HideMainPanel
+                    | HostCommand::ToggleWebServer
+                    | HostCommand::OpenWebUi
+                        if !crate::WITH_PANELS =>
+                    {
+                        continue
+                    }
                     HostCommand::OpenMainPanel => {
                         hover.cancel_timers();
                         hover.opened_by_hover = false;
