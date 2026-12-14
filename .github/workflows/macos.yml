@@ -59,7 +59,17 @@ jobs:
       - name: Package and verify both editions
         env:
           AI_QUOTA_SMOKE: ${{ inputs.smoke && '1' || '0' }}
-        run: bash scripts/package-macos.sh
+        run: |
+          set -euo pipefail
+          bash scripts/package-macos.sh
+          arch="$(uname -m)"
+          for edition in lite full; do
+            images=("target/public-macos/$arch/AI Quota_"*"_${arch}_${edition}.dmg")
+            if [[ ${#images[@]} -ne 1 || ! -s "${images[0]}" ]]; then
+              printf 'Expected one non-empty %s DMG for %s.\n' "$edition" "$arch" >&2
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ai-quota-${{ matrix.runner }}

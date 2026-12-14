@@ -83,7 +83,7 @@ build_edition() {
         if [[ "$status" != 2 || "$runtime_shaders" == 1 ]]; then
             return "$status"
         fi
-        echo "将使用 GPUI 运行时着色器重建 $edition，并重新检查路径。" >&2
+        printf '将使用 GPUI 运行时着色器重建 %s，并重新检查路径。\n' "$edition" >&2
         runtime_shaders=1
         build_binaries "$@"
         node scripts/check-macos-paths.mjs "$release"
