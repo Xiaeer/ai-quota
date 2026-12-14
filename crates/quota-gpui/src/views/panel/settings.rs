@@ -473,7 +473,7 @@ fn render_general_card(
         .child(two_col(
             toggle_row(
                 "sw-autostart",
-                "Windows 开机自动启动",
+                crate::platform::AUTOSTART_LABEL,
                 draft.desktop.autostart,
                 palette,
                 cx.listener(|this, _, _, cx| {
@@ -669,7 +669,7 @@ fn render_integrations_card(
                 .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
-                .child("Windows 系统提醒"),
+                .child(crate::platform::NOTIFICATION_LABEL),
         )
         .child(two_col(
             toggle_row(

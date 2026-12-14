@@ -366,9 +366,17 @@ impl ThemePalette {
 }
 
 pub fn ui_font_family() -> &'static str {
-    "Microsoft YaHei UI"
+    if cfg!(target_os = "macos") {
+        "PingFang SC"
+    } else {
+        "Microsoft YaHei UI"
+    }
 }
 
 pub fn mono_font_family() -> &'static str {
-    "Cascadia Mono"
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "Cascadia Mono"
+    }
 }

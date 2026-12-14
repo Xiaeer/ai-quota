@@ -4,17 +4,14 @@ mod assets;
 mod backend;
 mod coordinator;
 mod format;
+mod platform;
 mod settings;
 mod state;
-#[cfg(windows)]
-#[path = "../../windows_taskbar.rs"]
-mod taskbar;
 mod theme;
 mod tray;
 mod views;
 #[path = "../../quota-desktop/src/web_server.rs"]
 mod web_server;
-mod win32;
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -72,9 +69,13 @@ fn main() {
     install_panic_hook();
     log_info("starting ai-quota-gpui");
 
-    let _single_instance = match win32::acquire_single_instance("Local\\AIQuotaGpuiPrototype") {
-        Some(guard) => guard,
-        None => {
+    let _single_instance = match platform::acquire_single_instance() {
+        Ok(Some(guard)) => guard,
+        Err(err) => {
+            log_error(&format!("无法取得桌面单实例锁，{err:#}"));
+            return;
+        }
+        Ok(None) => {
             log_info("another instance is already running, exiting");
             return;
         }
@@ -103,6 +104,8 @@ fn main() {
     Application::new()
         .with_assets(EmbeddedAssets)
         .run(move |cx| {
+            #[cfg(target_os = "macos")]
+            platform::configure_application();
             coordinator::run(cx, initial_config, backend, handle);
         });
 

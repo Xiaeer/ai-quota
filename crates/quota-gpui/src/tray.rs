@@ -3,12 +3,12 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use quota_core::AppConfig;
 use tokio::sync::mpsc::UnboundedSender;
-use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::assets::APP_ICON_PNG;
+use crate::platform;
 use crate::state::{HostCommand, Preference, QuotaStore};
-use crate::win32::ScreenRect;
 
 pub struct TrayHost {
     pub tray: TrayIcon,
@@ -27,7 +27,7 @@ pub struct TrayHost {
 impl TrayHost {
     pub fn install(config: &AppConfig, tx: UnboundedSender<HostCommand>) -> Result<Self> {
         let icon = load_tray_icon()?;
-        let autostart = crate::win32::is_autostart_enabled().unwrap_or(config.desktop.autostart);
+        let autostart = crate::platform::is_autostart_enabled().unwrap_or(config.desktop.autostart);
 
         let item_popover = MenuItem::with_id(
             "popover",
@@ -51,8 +51,13 @@ impl TrayHost {
             config.desktop.pill_hover_popover,
             None,
         );
-        let item_autostart =
-            CheckMenuItem::with_id("autostart", "Windows 开机自动启动", true, autostart, None);
+        let item_autostart = CheckMenuItem::with_id(
+            "autostart",
+            platform::AUTOSTART_LABEL,
+            true,
+            autostart,
+            None,
+        );
         let item_theme =
             MenuItem::with_id("theme", theme_menu_label(&config.desktop.theme), true, None);
         let item_refresh = MenuItem::with_id("refresh", "立即刷新本地日志", true, None);
@@ -97,12 +102,7 @@ impl TrayHost {
                 ..
             } = event
             {
-                let anchor = ScreenRect {
-                    x: rect.position.x.round() as i32,
-                    y: rect.position.y.round() as i32,
-                    width: rect.size.width as i32,
-                    height: rect.size.height as i32,
-                };
+                let anchor = platform::tray_anchor(rect);
                 let _ = tx_tray.send(HostCommand::TogglePopover {
                     anchor: Some(anchor),
                     toggle: true,
@@ -235,18 +235,8 @@ impl TrayHost {
         Ok(())
     }
 
-    pub fn popup_pill_menu(&self) {
-        #[cfg(target_os = "windows")]
-        {
-            crate::win32::release_capture();
-            // The tray owns an activatable window for its entire lifetime, even
-            // before the first quick view or after the latter was discarded.
-            let hwnd = self.tray.window_handle() as isize;
-            // SAFETY: the tray is alive for the duration of this synchronous call.
-            let selected = unsafe { self.menu.show_context_menu_for_hwnd(hwnd, None) };
-            crate::log_info(&format!("pill context menu finished selected={selected}"));
-            crate::win32::post_null_message(hwnd);
-        }
+    pub fn popup_pill_menu(&self, pill: &platform::NativeWindow) {
+        platform::popup_pill_menu(&self.menu, &self.tray, pill);
     }
 }
 

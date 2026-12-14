@@ -17,13 +17,13 @@ use crate::format::{
     currency_short_label, format_money, format_signed_pct, format_time_clock, format_tokens,
     format_tps, format_usd, freshness_label, is_old_tps, next_currency, throttle_label, tier_label,
 };
+use crate::platform::{POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT};
 use crate::state::{HostCommand, Preference, QuotaStore};
 use crate::theme::{mono_font_family, ui_font_family, ResolvedTheme, ThemePalette};
 use crate::views::components::quota_card::{
     provider_logo_path, render_account_quotas, render_money_inline,
 };
 use crate::views::sparkline::render_sparkline;
-use crate::win32::{POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT};
 
 const DEFAULT_TIERS: &[ServiceTier] = &[
     ServiceTier::Standard,
@@ -172,9 +172,8 @@ impl Focusable for PopoverView {
 
 impl Render for PopoverView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Track true Win32 window-level hover (WM_MOUSEMOVE + WM_MOUSELEAVE).
         let popover_visible = self.store.read(cx).popover_visible;
-        let win_hovered = popover_visible && window.is_window_hovered();
+        let win_hovered = popover_visible && crate::platform::window_hovered(window);
         if win_hovered != self.last_window_hovered {
             self.last_window_hovered = win_hovered;
             self.store
@@ -484,6 +483,9 @@ impl Render for PopoverView {
 
         div()
             .id("ai-quota-popover-root")
+            .when(cfg!(target_os = "macos"), |root| {
+                root.child(crate::platform::hover_events(win_hovered))
+            })
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -493,7 +495,7 @@ impl Render for PopoverView {
             .text_color(palette.text_primary)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
-                // Promote hover preview to focused popover via Win32 outside AppCell borrow.
+                // Promote hover preview to focused popover outside the GPUI borrow.
                 store_for_focus.read(cx).send(HostCommand::FocusPopover);
             })
             .child(

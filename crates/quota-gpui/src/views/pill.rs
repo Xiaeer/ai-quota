@@ -9,7 +9,6 @@ use crate::assets::{embedded_image, ANTIGRAVITY_LOGO_PATH, CODEX_LOGO_PATH};
 use crate::format::{format_duration_short, format_tokens, is_old_tps, seconds_until};
 use crate::state::{HostCommand, QuotaStore};
 use crate::theme::{mono_font_family, ui_font_family, ResolvedTheme, ThemePalette};
-use crate::win32;
 
 pub struct PillView {
     store: Entity<QuotaStore>,
@@ -51,7 +50,7 @@ impl PillView {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.pressed_button != Some(MouseButton::Left) {
@@ -70,15 +69,11 @@ impl PillView {
         if dx > px(4.0) || dy > px(4.0) {
             self.drag_origin = None;
             self.drag_started = true;
-            if let Some(hwnd) = win32::hwnd_from_window(window) {
-                self.store
-                    .read(cx)
-                    .send(HostCommand::StartPillDrag { hwnd });
-            }
+            self.store.read(cx).send(HostCommand::StartPillDrag);
         }
     }
 
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event.button {
             MouseButton::Left => {
                 let was_click = self.drag_origin.take().is_some() && !self.drag_started;
@@ -100,9 +95,7 @@ impl PillView {
                 // Trigger native context menu on button UP after GPUI releases mouse capture.
                 self.drag_origin = None;
                 self.drag_started = false;
-                if let Some(hwnd) = win32::hwnd_from_window(window) {
-                    self.store.read(cx).send(HostCommand::ShowPillMenu { hwnd });
-                }
+                self.store.read(cx).send(HostCommand::ShowPillMenu);
             }
             _ => {}
         }
@@ -111,9 +104,8 @@ impl PillView {
 
 impl Render for PillView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Track true Win32 window-level hover (WM_MOUSEMOVE + WM_MOUSELEAVE) instead of
-        // div().on_hover, which misses WM_MOUSELEAVE and gets wedged if modal drag eats WM_LBUTTONUP.
-        let win_hovered = window.is_window_hovered();
+        // Window-level hover also handles mouse leave during native drag and menu tracking.
+        let win_hovered = crate::platform::window_hovered(window);
         if win_hovered != self.last_window_hovered {
             self.last_window_hovered = win_hovered;
             self.store
@@ -141,6 +133,9 @@ impl Render for PillView {
 
         let outer = div()
             .id("ai-quota-pill-root")
+            .when(cfg!(target_os = "macos"), |root| {
+                root.child(crate::platform::hover_events(win_hovered))
+            })
             .size_full()
             .bg(rgba(0x00000000))
             .font_family(ui_font_family())

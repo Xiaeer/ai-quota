@@ -21,7 +21,7 @@ use tokio::time::MissedTickBehavior;
 use crate::format::validate_external_url;
 use crate::settings::SettingsWriter;
 use crate::web_server::{WebServerManager, WebServerStatus};
-use crate::{log_error, win32};
+use crate::{log_error, platform};
 
 pub enum AppEvent {
     Snapshot(Arc<PublishedSnapshots>),
@@ -143,7 +143,6 @@ impl Backend {
             tokio::spawn(rpc_worker(hub, web_manager, rpc_rx, event_tx.clone()));
         }
         tokio::spawn(countdown(event_tx.clone()));
-        tokio::spawn(watch_fullscreen(event_tx.clone()));
         Self {
             events,
             event_tx,
@@ -191,7 +190,7 @@ fn start_alerts(hub: WatchHub) {
         while let Some(alert) = alerts.recv().await {
             let hub = hub.clone();
             let result = spawn_blocking(move || {
-                let delivery = win32::send_alert_toast(&alert);
+                let delivery = platform::send_alert_toast(&alert.title, &alert.body);
                 if let Err(error) = hub.finish_alert(&alert, delivery.is_ok()) {
                     log_error(&format!("更新通知记录失败: {error:#}"));
                 }
@@ -235,24 +234,6 @@ async fn countdown(events: UnboundedSender<AppEvent>) {
         ticks.tick().await;
         if events.send(AppEvent::CountdownTick).is_err() {
             break;
-        }
-    }
-}
-
-async fn watch_fullscreen(events: UnboundedSender<AppEvent>) {
-    let mut ticks = tokio::time::interval(Duration::from_secs(2));
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut last_active = false;
-    loop {
-        ticks.tick().await;
-        let active = spawn_blocking(win32::is_fullscreen_app_active)
-            .await
-            .unwrap_or(false);
-        if active != last_active {
-            last_active = active;
-            if events.send(AppEvent::FullscreenChanged(active)).is_err() {
-                break;
-            }
         }
     }
 }

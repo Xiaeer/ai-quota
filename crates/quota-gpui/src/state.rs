@@ -9,8 +9,8 @@ use quota_core::AppConfig;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::format::{effective_freshness, forecast_label};
+use crate::platform::{ScreenRect, POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT};
 use crate::web_server::WebServerStatus;
-use crate::win32::{ScreenRect, POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT};
 
 #[derive(Debug, Clone)]
 pub enum HostCommand {
@@ -28,12 +28,8 @@ pub enum HostCommand {
     ExpireHiddenWindows,
     SetPillHovered(bool),
     SetPopoverHovered(bool),
-    StartPillDrag {
-        hwnd: isize,
-    },
-    ShowPillMenu {
-        hwnd: isize,
-    },
+    StartPillDrag,
+    ShowPillMenu,
     ForceRefresh,
     ChangePreference(Preference),
     ToggleWebServer,
@@ -123,7 +119,7 @@ pub struct QuotaStore {
 impl QuotaStore {
     pub fn new(config: AppConfig, tx: UnboundedSender<HostCommand>) -> Self {
         let port = config.web_server.port;
-        let autostart = crate::win32::is_autostart_enabled().unwrap_or(config.desktop.autostart);
+        let autostart = crate::platform::is_autostart_enabled().unwrap_or(config.desktop.autostart);
         Self {
             snapshot: None,
             web_pending: usize::from(crate::WITH_PANELS && config.web_server.enabled),

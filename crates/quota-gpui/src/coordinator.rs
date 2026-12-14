@@ -10,15 +10,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::backend::{AppEvent, Backend, PanelRpc, WebRequest};
+use crate::platform::{self, ScreenRect};
 use crate::state::{HostCommand, Preference, QuotaStore};
 use crate::tray::TrayHost;
 use crate::views::panel::MainPanelView;
-use crate::win32::{self, ScreenRect};
 use crate::{log_error, log_info};
 use windows::{
-    hide_main_panel, hide_popover, open_main_panel_window, open_pill_window,
+    hide_main_panel, hide_popover, native_handle, open_main_panel_window, open_pill_window,
     resize_visible_popover, resolve_popover_anchor, show_main_panel, show_popover,
-    sync_main_panel_theme, sync_pill_geometry, visible_pill_rect, window_hwnd, WindowCache,
+    sync_main_panel_theme, sync_pill_geometry, visible_pill_rect, WindowCache,
 };
 
 const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -95,6 +95,29 @@ pub fn run(
     let pill_handle =
         open_pill_window(store.clone(), &initial_config, cx).expect("创建原生悬浮胶囊窗口失败");
 
+    // AppKit queries must run on the UI thread.
+    let events = backend.event_tx.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut last = false;
+        while !events.is_closed() {
+            #[cfg(target_os = "macos")]
+            let active = platform::is_fullscreen_app_active();
+            #[cfg(not(target_os = "macos"))]
+            let active = cx
+                .background_executor()
+                .spawn(async { platform::is_fullscreen_app_active() })
+                .await;
+            if active != last {
+                last = active;
+                if events.send(AppEvent::FullscreenChanged(active)).is_err() {
+                    break;
+                }
+            }
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+        }
+    })
+    .detach();
+
     let ui_store = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut quit_requested: Option<Instant> = None;
@@ -103,21 +126,14 @@ pub fn run(
         let mut main_panel = WindowCache::<MainPanelView>::new(cache.panel_seconds);
         let mut panel_placement = None;
         let mut quick_view = WindowCache::new(cache.popover_seconds);
-        // Release GPUI borrows before synchronous Win32 resize messages.
-        let pill_hwnd = window_hwnd(cx, pill_handle.into());
-        if let Some(hwnd) = pill_hwnd {
-            win32::configure_floating_window(hwnd, true);
+        // Release GPUI borrows before native resize callbacks.
+        let pill_native = native_handle(cx, pill_handle.into());
+        let pill_native = pill_native.as_ref();
+        if let Some(native) = pill_native {
+            platform::configure_floating_window(native, true);
         }
         #[cfg(windows)]
-        let _taskbar_watch = pill_hwnd.and_then(|hwnd| {
-            if let Err(err) = crate::taskbar::watch_foreground(hwnd as _) {
-                log_error(&format!("无法监听前台窗口切换，{err}"));
-                return None;
-            }
-            Some(gpui::Subscription::new(move || {
-                crate::taskbar::stop_watching_foreground(hwnd as _);
-            }))
-        });
+        let _taskbar_watch = pill_native.and_then(platform::watch_pill);
         sync_pill_geometry(
             cx,
             &pill_handle,
@@ -126,6 +142,10 @@ pub fn run(
             hover.fullscreen_hidden,
         );
         log_info("GPUI windows initialized and placed");
+        #[cfg(target_os = "macos")]
+        if tray.is_some() && pill_native.is_some_and(platform::pill_is_visible) {
+            log_info("macOS tray and pill ready");
+        }
 
         // Full saves must see acknowledged native preferences. Queue conflicting commands
         // in order, keeping drag, browser, and other UI interactions responsive.
@@ -273,7 +293,7 @@ pub fn run(
                             if saved.desktop.autostart != s.config.desktop.autostart
                                 && saved.desktop.autostart != s.autostart_enabled
                             {
-                                match win32::set_autostart_enabled(saved.desktop.autostart) {
+                                match platform::set_autostart_enabled(saved.desktop.autostart) {
                                     Ok(()) => s.autostart_enabled = saved.desktop.autostart,
                                     Err(err) => {
                                         saved.desktop.autostart = s.autostart_enabled;
@@ -439,7 +459,7 @@ pub fn run(
                     if gen_id != hover.open_gen || hover.fullscreen_hidden {
                         continue;
                     }
-                    let cursor_still_on_pill = pill_hwnd.is_some_and(win32::cursor_in_window);
+                    let cursor_still_on_pill = pill_native.is_some_and(platform::cursor_in_window);
                     if !cursor_still_on_pill {
                         hover.pill_hovered = false;
                         let _ = cx.update_entity(&store, |s, cx| {
@@ -457,7 +477,7 @@ pub fn run(
                         if hover_enabled && !already_visible {
                             hover.popover_anchor = PopoverAnchorKind::Pill;
                             let pill_rect =
-                                visible_pill_rect(cx, &store, pill_hwnd, hover.fullscreen_hidden);
+                                visible_pill_rect(cx, &store, pill_native, hover.fullscreen_hidden);
                             show_popover(cx, &mut quick_view, &store, pill_rect, pill_rect, false);
                             hover.opened_by_hover = true;
                         }
@@ -467,8 +487,11 @@ pub fn run(
                 Next::Event(AppEvent::HoverCloseFired(gen_id)) => {
                     if gen_id == hover.close_gen && hover.close_pending {
                         hover.close_pending = false;
-                        let on_pill = pill_hwnd.is_some_and(win32::cursor_in_window);
-                        let on_popover = quick_view.hwnd(cx).is_some_and(win32::cursor_in_window);
+                        let on_pill = pill_native.is_some_and(platform::cursor_in_window);
+                        let on_popover = quick_view
+                            .native_handle(cx)
+                            .as_ref()
+                            .is_some_and(platform::cursor_in_window);
                         if hover.opened_by_hover && !on_pill && !on_popover {
                             hover.pill_hovered = false;
                             hover.popover_hovered = false;
@@ -489,11 +512,14 @@ pub fn run(
                     let now = Instant::now();
                     main_panel.release_if_idle(cx, now);
                     quick_view.release_if_idle(cx, now);
-                    // A missing WM_MOUSELEAVE needs the same grace period as a normal exit.
+                    // A missed mouse exit needs the same grace period as a normal exit.
                     if hover.opened_by_hover
                         && !hover.close_pending
-                        && !pill_hwnd.is_some_and(win32::cursor_in_window)
-                        && !quick_view.hwnd(cx).is_some_and(win32::cursor_in_window)
+                        && !pill_native.is_some_and(platform::cursor_in_window)
+                        && !quick_view
+                            .native_handle(cx)
+                            .as_ref()
+                            .is_some_and(platform::cursor_in_window)
                     {
                         schedule_hover_close(&rt_bg, &mut hover, &backend.event_tx);
                     }
@@ -509,8 +535,8 @@ pub fn run(
                     if pill {
                         // Auto-hide and Explorer restarts can change Z order without a focus change.
                         #[cfg(windows)]
-                        if let Some(hwnd) = pill_hwnd {
-                            crate::taskbar::restore_order(hwnd as _);
+                        if let Some(native) = pill_native {
+                            platform::restore_pill_order(native);
                         }
                         let _ = pill_handle.update(cx, |_, _, cx| cx.notify());
                     }
@@ -570,7 +596,7 @@ pub fn run(
                             };
                             hover.popover_anchor = anchor_kind;
                             let pill_rect =
-                                visible_pill_rect(cx, &store, pill_hwnd, hover.fullscreen_hidden);
+                                visible_pill_rect(cx, &store, pill_native, hover.fullscreen_hidden);
                             let effective_anchor = resolve_popover_anchor(anchor_kind, pill_rect);
                             show_popover(
                                 cx,
@@ -586,8 +612,8 @@ pub fn run(
                     HostCommand::FocusPopover => {
                         hover.cancel_timers();
                         hover.opened_by_hover = false;
-                        if let Some(hwnd) = quick_view.hwnd(cx) {
-                            win32::focus_window(hwnd);
+                        if let Some(ref native) = quick_view.native_handle(cx) {
+                            platform::focus_window(native);
                         }
                     }
                     HostCommand::HidePopover => {
@@ -661,8 +687,9 @@ pub fn run(
                                 .read_entity(&store, |s, _| s.main_panel_visible)
                                 .unwrap_or(false)
                         {
-                            panel_placement =
-                                window_hwnd(cx, panel.into()).and_then(win32::main_placement);
+                            panel_placement = native_handle(cx, panel.into())
+                                .as_ref()
+                                .and_then(platform::main_placement);
                             hide_main_panel(cx, &panel, &store);
                             main_panel.hidden(cx);
                         }
@@ -680,7 +707,7 @@ pub fn run(
                             .unwrap_or(false);
                         if popover_visible && let Some(handle) = &quick_view.handle {
                             let pill_rect =
-                                visible_pill_rect(cx, &store, pill_hwnd, hover.fullscreen_hidden);
+                                visible_pill_rect(cx, &store, pill_native, hover.fullscreen_hidden);
                             let effective_anchor =
                                 resolve_popover_anchor(hover.popover_anchor, pill_rect);
                             resize_visible_popover(cx, handle, &store, effective_anchor, pill_rect);
@@ -690,7 +717,7 @@ pub fn run(
                         if hover.dragging || hover.menu_open {
                             continue;
                         }
-                        let actual_hovered = pill_hwnd.is_some_and(win32::cursor_in_window);
+                        let actual_hovered = pill_native.is_some_and(platform::cursor_in_window);
                         if is_hovered != actual_hovered {
                             // Ignore stale hover events queued during modal drag/menu loops.
                             continue;
@@ -729,7 +756,10 @@ pub fn run(
                             .read_entity(&store, |s, _| s.popover_visible)
                             .unwrap_or(false);
                         let actual_hovered = popover_visible
-                            && quick_view.hwnd(cx).is_some_and(win32::cursor_in_window);
+                            && quick_view
+                                .native_handle(cx)
+                                .as_ref()
+                                .is_some_and(platform::cursor_in_window);
                         if is_hovered != actual_hovered {
                             continue;
                         }
@@ -740,7 +770,8 @@ pub fn run(
                             schedule_hover_close(&rt_bg, &mut hover, &backend.event_tx);
                         }
                     }
-                    HostCommand::StartPillDrag { hwnd } => {
+                    HostCommand::StartPillDrag => {
+                        let Some(native) = pill_native else { continue };
                         hover.dragging = true;
                         hover.cancel_timers();
                         hover.opened_by_hover = false;
@@ -752,11 +783,11 @@ pub fn run(
                         {
                             hide_popover(cx, &mut quick_view, &store);
                         }
-                        win32::start_native_drag(hwnd);
+                        platform::drag_pill(native, cx).await;
                         hover.dragging = false;
-                        let initial_hovered = win32::cursor_in_window(hwnd);
+                        let initial_hovered = platform::cursor_in_window(native);
                         hover.pill_hovered = initial_hovered;
-                        if let Some(rect) = win32::window_rect(hwnd) {
+                        if let Some(rect) = platform::window_rect(native) {
                             let _ = cx.update_entity(&store, |s, cx| {
                                 s.pill_hovered = initial_hovered;
                                 s.config.desktop.pill_x = Some(rect.x);
@@ -779,7 +810,7 @@ pub fn run(
                         }
                         // Re-sync GPUI hover + TME_LEAVE after modal drag & edge snapping so
                         // leaving the pill later fires WM_MOUSELEAVE reliably.
-                        let still_hovered = win32::sync_cursor_hover(hwnd);
+                        let still_hovered = platform::sync_cursor_hover(native);
                         hover.pill_hovered = still_hovered;
                         let hover_enabled = cx
                             .update_entity(&store, |s, cx| {
@@ -800,7 +831,8 @@ pub fn run(
                             schedule_hover_open(&rt_bg, &mut hover, &backend.event_tx);
                         }
                     }
-                    HostCommand::ShowPillMenu { hwnd } => {
+                    HostCommand::ShowPillMenu => {
+                        let Some(native) = pill_native else { continue };
                         hover.menu_open = true;
                         hover.cancel_timers();
                         hover.opened_by_hover = false;
@@ -812,10 +844,10 @@ pub fn run(
                             hide_popover(cx, &mut quick_view, &store);
                         }
                         if let Some(t) = &tray {
-                            t.popup_pill_menu();
+                            t.popup_pill_menu(native);
                         }
                         hover.menu_open = false;
-                        let still_hovered = win32::sync_cursor_hover(hwnd);
+                        let still_hovered = platform::sync_cursor_hover(native);
                         hover.pill_hovered = still_hovered;
                         let _ = cx.update_entity(&store, |s, cx| {
                             if s.pill_hovered != still_hovered {
@@ -877,7 +909,7 @@ pub fn run(
                                 }
                                 Preference::ToggleAutostart => {
                                     let next = !s.autostart_enabled;
-                                    match win32::set_autostart_enabled(next) {
+                                    match platform::set_autostart_enabled(next) {
                                         Ok(()) => {
                                             s.autostart_enabled = next;
                                             desktop.autostart = next;
@@ -1088,22 +1120,22 @@ pub fn run(
                     error.as_deref(),
                 ) {
                     QuitDecision::Wait => continue,
-                    QuitDecision::Confirm(reason) if !win32::confirm_unsaved_exit(reason) => {
+                    QuitDecision::Confirm(reason) if !platform::confirm_unsaved_exit(reason) => {
                         quit_requested = None;
                         continue;
                     }
                     _ => {}
                 }
                 if let Some(panel) = &main_panel.handle
-                    && let Some(hwnd) = window_hwnd(cx, (*panel).into())
+                    && let Some(ref native) = native_handle(cx, (*panel).into())
                 {
-                    win32::hide_main_window(hwnd);
+                    platform::hide_main_window(native);
                 }
-                if let Some(hwnd) = quick_view.hwnd(cx) {
-                    win32::set_window_visible(hwnd, false, false);
+                if let Some(ref native) = quick_view.native_handle(cx) {
+                    platform::set_window_visible(native, false, false);
                 }
-                if let Some(hwnd) = pill_hwnd {
-                    win32::set_window_visible(hwnd, false, false);
+                if let Some(native) = pill_native {
+                    platform::set_window_visible(native, false, false);
                 }
                 drop(tray);
                 let _ = cx.update(|cx| cx.quit());

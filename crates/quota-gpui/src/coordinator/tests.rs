@@ -437,10 +437,10 @@ async fn exercise_panel(
         })
         .unwrap()
         .unwrap();
-    let panel_hwnd = window_hwnd(cx, panel.into()).unwrap();
-    let mut rect = win32::window_rect(panel_hwnd).unwrap();
-    rect.width = (win32::MAIN_PANEL_MIN_WIDTH * window_scale(cx, panel.into())) as i32;
-    win32::set_main_window_rect(panel_hwnd, rect);
+    let panel_hwnd = native_handle(cx, panel.into()).unwrap();
+    let mut rect = platform::window_rect(&panel_hwnd).unwrap();
+    rect.width = (platform::MAIN_PANEL_MIN_WIDTH * window_scale(cx, panel.into())) as i32;
+    platform::set_main_window_rect(&panel_hwnd, rect);
     panel
         .update(cx, |view, _, cx| {
             view.radar_provider = ProviderId::Codex;
@@ -665,11 +665,11 @@ async fn exercise_taskbar_order(
 
     // Only move the test pill. Never change Explorer's windows or the user's pointer.
     let taskbar = unsafe { FindWindowW(windows_sys::w!("Shell_TrayWnd"), std::ptr::null()) };
-    let Some(bar) = win32::window_rect(taskbar as isize) else {
+    let Some(bar) = platform::window_rect(&(taskbar as isize)) else {
         println!("TASKBAR: no Explorer taskbar, skipping");
         return true;
     };
-    let (screen, _) = win32::monitor_bounds_for_window(Some(taskbar as isize), None);
+    let (screen, _) = platform::monitor_bounds_for_window(Some(&(taskbar as isize)), None);
     let point = POINT {
         x: bar.x + bar.width / 2,
         y: bar.center_y(),
@@ -679,8 +679,8 @@ async fn exercise_taskbar_order(
         return true;
     }
 
-    let hwnd = window_hwnd(cx, pill.into()).unwrap();
-    let original = win32::window_rect(hwnd).unwrap();
+    let hwnd = native_handle(cx, pill.into()).unwrap();
+    let original = platform::window_rect(&hwnd).unwrap();
     let previous = cx
         .update_entity(store, |s, _| {
             let d = &mut s.config.desktop;
@@ -691,7 +691,7 @@ async fn exercise_taskbar_order(
         })
         .unwrap();
     sync_pill_geometry(cx, &pill, store, true, false);
-    let dropped = win32::window_rect(hwnd).unwrap();
+    let dropped = platform::window_rect(&hwnd).unwrap();
     // Reproduce Explorer putting the taskbar ahead of the pill after the native move loop.
     let moved = unsafe {
         SetWindowPos(
@@ -709,7 +709,7 @@ async fn exercise_taskbar_order(
         .timer(Duration::from_millis(200))
         .await;
     let hit = unsafe { WindowFromPoint(point) } as isize == hwnd;
-    let stayed = win32::window_rect(hwnd) == Some(dropped);
+    let stayed = platform::window_rect(&hwnd) == Some(dropped);
     let inactive = unsafe { GetForegroundWindow() } as isize != hwnd;
     cx.update_entity(store, |s, _| {
         (s.config.desktop.pill_x, s.config.desktop.pill_y) = previous;
@@ -724,8 +724,8 @@ async fn exercise_taskbar_order(
 #[test]
 #[ignore = "requires Windows desktop GPU session (single Application per process)"]
 fn gpui_windows_lifecycle_smoke() {
+    use crate::platform::{PILL_HEIGHT, PILL_WIDTH_QUOTA, POPOVER_WIDTH};
     use crate::views::{pill::PillView, popover::PopoverView};
-    use crate::win32::{PILL_HEIGHT, PILL_WIDTH_QUOTA, POPOVER_WIDTH};
     use gpui::Application;
     use quota_core::model::{CurrencyMode, ProviderId, UsageEvent, WeeklyCycleRecord};
     use quota_core::providers::{codex::CodexProvider, QuotaProvider};
@@ -848,7 +848,7 @@ fn gpui_windows_lifecycle_smoke() {
                     })
                     .unwrap();
                 let bounds = |cx: &mut AsyncApp, handle: gpui::AnyWindowHandle| {
-                    let rect = win32::window_rect(window_hwnd(cx, handle).unwrap()).unwrap();
+                    let rect = platform::window_rect(&native_handle(cx, handle).unwrap()).unwrap();
                     let scale = window_scale(cx, handle);
                     let viewport = cx
                         .update_window(handle, |_, w, _| w.viewport_size())

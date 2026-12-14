@@ -52,6 +52,22 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSAlert", "NSAppearance", "NSApplication", "NSEvent", "NSGraphics",
+    "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSArray", "NSBundle", "NSError", "NSGeometry", "NSString", "NSUUID",
+] }
+objc2-service-management = "0.3"
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound",
+    "UNNotificationTrigger", "UNUserNotificationCenter",
+] }
+
 [dev-dependencies]
 reqwest.workspace = true
 tempfile.workspace = true
