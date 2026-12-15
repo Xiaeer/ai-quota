@@ -23,6 +23,7 @@ use crate::theme::{mono_font_family, ui_font_family, ResolvedTheme, ThemePalette
 use crate::views::components::quota_card::{
     provider_logo_path, render_account_quotas, render_money_inline,
 };
+use crate::views::components::select::render_tier_select;
 use crate::views::sparkline::render_sparkline;
 
 const DEFAULT_TIERS: &[ServiceTier] = &[
@@ -50,15 +51,18 @@ pub struct PopoverView {
     store: Entity<QuotaStore>,
     focus_handle: FocusHandle,
     provider_ui: HashMap<ProviderId, ProviderUiState>,
+    tier_menu_open: bool,
     last_window_hovered: bool,
     heights: Rc<PopoverSectionHeights>,
 }
 
 impl PopoverView {
     pub fn new(store: Entity<QuotaStore>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, store, cx| {
+        cx.observe(&store, |this, store, cx| {
             if store.read(cx).popover_visible {
                 cx.notify();
+            } else {
+                this.tier_menu_open = false;
             }
         })
         .detach();
@@ -67,6 +71,7 @@ impl PopoverView {
             store,
             focus_handle,
             provider_ui: HashMap::new(),
+            tier_menu_open: false,
             last_window_hovered: false,
             heights: Rc::new(PopoverSectionHeights::default()),
         }
@@ -96,7 +101,11 @@ impl PopoverView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         if key.eq_ignore_ascii_case("escape") {
-            self.store.read(cx).send(HostCommand::HidePopover);
+            if self.tier_menu_open {
+                self.close_tier_menu(cx);
+            } else {
+                self.store.read(cx).send(HostCommand::HidePopover);
+            }
         } else if key.eq_ignore_ascii_case("r")
             && !event.keystroke.modifiers.control
             && !event.keystroke.modifiers.alt
@@ -146,21 +155,11 @@ impl PopoverView {
         cx.notify();
     }
 
-    fn cycle_tier(
-        &mut self,
-        provider: ProviderId,
-        tiers: &[ServiceTier],
-        current: ServiceTier,
-        cx: &mut Context<Self>,
-    ) {
-        if tiers.len() <= 1 {
-            return;
+    fn close_tier_menu(&mut self, cx: &mut Context<Self>) {
+        if self.tier_menu_open {
+            self.tier_menu_open = false;
+            cx.notify();
         }
-        let idx = tiers.iter().position(|&t| t == current).unwrap_or(0);
-        let next = tiers[(idx + 1) % tiers.len()];
-        let entry = self.provider_ui.entry(provider).or_default();
-        entry.selected_tier = Some(next);
-        cx.notify();
     }
 }
 
@@ -494,6 +493,7 @@ impl Render for PopoverView {
             .font_family(ui_font_family())
             .text_color(palette.text_primary)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_click(cx.listener(|this, _, _, cx| this.close_tier_menu(cx)))
             .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                 // Promote hover preview to focused popover outside the GPUI borrow.
                 store_for_focus.read(cx).send(HostCommand::FocusPopover);
@@ -780,7 +780,7 @@ impl PopoverView {
 
         let quota_grid = render_account_quotas(provider, now_ms, palette, px(8.0));
 
-        // Model selector + Codex tier pill
+        // Model selector + Codex service tier
         let model_display = model_rows
             .first()
             .map(|m| m.display_name.clone())
@@ -866,26 +866,25 @@ impl PopoverView {
         }
 
         if codex && !model_rows.is_empty() {
-            let tiers_for_click = tiers.clone();
-            model_row = model_row.child(
-                div()
-                    .id("codex-tier-cycle")
-                    .flex_shrink_0()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(palette.border_subtle)
-                    .bg(palette.bg_card)
-                    .hover(move |s| s.bg(pal_copy.bg_surface_hover))
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .text_color(palette.text_primary)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cycle_tier(pid, &tiers_for_click, shown_tier, cx);
-                    }))
-                    .child(format!("{} ▾", tier_label(shown_tier))),
-            );
+            let popover = cx.entity().downgrade();
+            model_row = model_row.child(render_tier_select(
+                "popover-codex-tier",
+                shown_tier,
+                &tiers,
+                self.tier_menu_open,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.tier_menu_open = !this.tier_menu_open;
+                    cx.notify();
+                }),
+                move |tier, cx| {
+                    let _ = popover.update(cx, |this, cx| {
+                        this.provider_ui.entry(pid).or_default().selected_tier = Some(tier);
+                        this.close_tier_menu(cx);
+                    });
+                },
+            ));
         }
 
         // Decision rows box

@@ -481,6 +481,9 @@ pub struct WeeklyCyclePoint {
     pub models: Vec<WeeklyCycleModelShare>,
     #[serde(default)]
     pub is_current: bool,
+    /// Only cycles on the active weekly plan can be compared with its baseline.
+    #[serde(default)]
+    pub is_current_plan: bool,
     #[serde(default = "default_cycle_window_mode")]
     pub window_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

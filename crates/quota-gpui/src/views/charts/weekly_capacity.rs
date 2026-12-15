@@ -228,7 +228,7 @@ pub fn render_weekly_capacity_chart(
                     window.paint_path(path, pal.text_good);
                 }
                 let tag = format!(
-                    "近{}周基线 {}",
+                    "同套餐近{}周基线 {}",
                     baseline_count.max(1),
                     format_money_compact(base, fx, currency)
                 );
@@ -406,6 +406,14 @@ pub fn render_weekly_capacity_chart(
                             }),
                     ),
             )
+            .when_some(pt.plan_tier.as_ref(), |tip, plan| {
+                tip.child(kv_row(
+                    "套餐",
+                    plan.to_ascii_uppercase(),
+                    palette.text_primary,
+                    palette,
+                ))
+            })
             .child(kv_row(
                 "已用额度 / 请求",
                 format!(

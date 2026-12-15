@@ -235,7 +235,7 @@ function WeeklyCycleTooltip({
       <div className="flex items-center justify-between gap-2 border-b border-quota-inner pb-1.5">
         <span className="font-medium text-quota-primary">{formatCycleRange(row.cycleStartMs, row.cycleEndMs)}</span>
         <span className="rounded-md bg-quota-surface px-1.5 py-0.5 text-[11px] text-quota-secondary">
-          {row.isCurrent ? "进行中" : "已归档"}
+          {row.planTier && `${row.planTier.toUpperCase()} · `}{row.isCurrent ? "进行中" : "已归档"}
         </span>
       </div>
       <dl className="space-y-1">
@@ -703,7 +703,7 @@ function WeeklyCapacity({ provider, fx, currency }: {
                     stroke="var(--chart-axis)"
                     strokeDasharray="4 4"
                     ifOverflow="extendDomain"
-                    label={{ value: `近${baselineSampleCount}周基线`, position: "insideBottomLeft", fill: "var(--chart-axis)", fontSize: 11 }}
+                    label={{ value: `同套餐近${baselineSampleCount}周基线`, position: "insideBottomLeft", fill: "var(--chart-axis)", fontSize: 11 }}
                   />
                 )}
                 {hasCost && <Bar yAxisId="cost" dataKey="fullWeekCost" name="反推 100% 估值" maxBarSize={48} radius={[6, 6, 0, 0]} fill="var(--chart-bar-agy)" isAnimationActive={false} />}
@@ -748,6 +748,7 @@ function WeeklyCapacity({ provider, fx, currency }: {
                 const rowKey = `${row.cycleStartMs}-${row.planTier ?? ""}`;
                 const expanded = expandedCycle === rowKey;
                 const canCompareBaseline =
+                  row.isCurrentPlan !== false &&
                   chart.baseline4wUsd !== null &&
                   chart.baseline4wUsd > 1e-6 &&
                   row.inferredFullWeekUsd !== null &&
@@ -789,6 +790,9 @@ function WeeklyCapacity({ provider, fx, currency }: {
                             <span className="text-quota-primary group-hover:underline">
                               {formatCycleShortRange(row.cycleStartMs, row.cycleEndMs)}
                             </span>
+                            {row.planTier && (
+                              <span className="text-[11px] uppercase text-quota-secondary">{row.planTier}</span>
+                            )}
                             {row.isCurrent && (
                               <span className="ml-1 rounded-md bg-quota-agy-soft px-1.5 py-0.5 font-sans text-[11px] font-medium text-quota-agy-text">
                                 进行中

@@ -101,6 +101,7 @@ export interface WeeklyCyclePoint {
   inferredFullWeekTotalTokens?: number | null;
   models?: WeeklyCycleModelShare[];
   isCurrent?: boolean;
+  isCurrentPlan?: boolean;
   windowMode?: string;
   planTier?: string | null;
 }

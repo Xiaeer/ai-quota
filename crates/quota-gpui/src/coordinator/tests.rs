@@ -450,6 +450,16 @@ async fn exercise_panel(
     cx.background_executor()
         .timer(Duration::from_millis(130))
         .await;
+    // At minimum width a horizontal scroll wrapper used to leave only the header visible.
+    let cycle_fits = panel
+        .update(cx, |view, window, _| {
+            view.cycle_list.bounds_for_item(0).is_some_and(|row| {
+                row.size.width > gpui::px(0.0)
+                    && row.size.height > gpui::px(0.0)
+                    && row.right() <= window.viewport_size().width
+            })
+        })
+        .unwrap();
     panel
         .update(cx, |view, _, cx| {
             view.set_tab(PanelTab::Providers, cx);
@@ -646,9 +656,9 @@ async fn exercise_panel(
         })
         .unwrap();
     println!(
-        "PANEL: requests={page_ok} tab_focus={focus_ok} concurrent={concurrent} draft={kept_draft} edits={kept_edits} recovered={recovered}"
+        "PANEL: cycle_fits={cycle_fits} requests={page_ok} tab_focus={focus_ok} concurrent={concurrent} draft={kept_draft} edits={kept_edits} recovered={recovered}"
     );
-    page_ok && focus_ok && concurrent && kept_draft && kept_edits && recovered
+    cycle_fits && page_ok && focus_ok && concurrent && kept_draft && kept_edits && recovered
 }
 
 #[cfg(windows)]

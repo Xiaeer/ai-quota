@@ -961,16 +961,15 @@ pub fn compute_anti_nerf(
             ),
         };
 
+    // The ledger already scopes the archive to this provider, account and quota bucket.
+    // Show plan changes in the timeline while keeping baseline comparisons plan-specific.
     let history_weeks: Vec<WeeklyCyclePoint> = archived_cycles
         .iter()
-        .filter(|c| {
-            current_plan_norm.is_empty()
-                || crate::ledger::normalize_plan_tier(c.plan_tier.as_deref()) == current_plan_norm
-        })
         .map(|c| {
-            let is_current = !weekly_expired
-                && crate::ledger::normalize_plan_tier(c.plan_tier.as_deref()) == current_plan_norm
-                && c.cycle_start_ms == current_cycle_start_ms;
+            let is_current_plan =
+                crate::ledger::normalize_plan_tier(c.plan_tier.as_deref()) == current_plan_norm;
+            let is_current =
+                !weekly_expired && is_current_plan && c.cycle_start_ms == current_cycle_start_ms;
             WeeklyCyclePoint {
                 cycle_start_ms: c.cycle_start_ms,
                 cycle_end_ms: c.cycle_end_ms,
@@ -991,6 +990,7 @@ pub fn compute_anti_nerf(
                 inferred_full_week_total_tokens: c.inferred_full_week_total_tokens,
                 models: c.models.clone(),
                 is_current,
+                is_current_plan,
                 window_mode: c.window_mode.clone(),
                 plan_tier: c.plan_tier.clone(),
             }

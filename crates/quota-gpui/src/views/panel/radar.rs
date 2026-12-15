@@ -6,7 +6,9 @@ use std::sync::{Arc, Weak};
 use gpui::{
     div, img, prelude::*, px, relative, AnyElement, Context, FontWeight, ObjectFit, SharedString,
 };
-use quota_core::model::{CurrencyMode, ProviderId, ProviderView, ServiceTier, WeeklyCyclePoint};
+use quota_core::model::{
+    CurrencyMode, FreshnessState, ProviderId, ProviderView, ServiceTier, WeeklyCyclePoint,
+};
 
 use crate::assets::embedded_image;
 use crate::format::{
@@ -20,8 +22,8 @@ use crate::views::charts::daily_heatmap::{
 use crate::views::charts::tps_timeline::render_tps_timeline_chart;
 use crate::views::charts::weekly_capacity::{cycle_unit_price_per_m, render_weekly_capacity_chart};
 use crate::views::charts::{daily_heatmap, tps_timeline, weekly_capacity};
-use crate::views::components::quota_card::provider_logo_path;
-use crate::views::components::select::{render_select, SelectOption};
+use crate::views::components::quota_card::{provider_logo_path, render_money_inline};
+use crate::views::components::select::{render_select, render_tier_select, SelectOption};
 use crate::views::panel::{CapacityRightMetric, MainPanelView};
 
 // Each plot owns its hover state. Moving across one chart does not invalidate
@@ -212,6 +214,7 @@ pub fn render_radar_tab(
 
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .gap(px(14.0))
@@ -328,14 +331,13 @@ fn render_weekly_capacity_section(
     let fx = snapshot.dashboard.usd_to_cny;
     let radar = &provider.anti_nerf;
     let (status_bg, status_border, status_fg) = palette.anti_nerf_colors(radar.status);
-    let current_cycle = radar
-        .history_weeks
-        .iter()
-        .rev()
-        .find(|w| w.is_current)
-        .or_else(|| radar.history_weeks.last());
-
-    let used_pct = current_cycle.map(|c| c.max_used_percent);
+    let current_cycle = radar.history_weeks.iter().find(|w| w.is_current);
+    let used_pct = provider
+        .weekly_quota
+        .as_ref()
+        .filter(|quota| quota.freshness != FreshnessState::Expired)
+        .and_then(|quota| quota.used_percent)
+        .or_else(|| current_cycle.map(|c| c.max_used_percent));
     let used_tokens = current_cycle
         .map(|c| c.used_total_tokens.unwrap_or(c.used_input_tokens))
         .unwrap_or(provider.capacity.used_input_tokens);
@@ -351,12 +353,9 @@ fn render_weekly_capacity_section(
         .map(|m| format!("主模型 {} ({:.0}%)", m.display_name, m.cost_share_pct))
         .unwrap_or_else(|| "按官方周额度反推".to_owned());
 
-    // 4 Cycle KPIs
-    let kpis = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .gap(px(10.0))
+    // Wrap the cards in pairs so a narrow panel has two balanced rows.
+    let pair = || div().flex_1().min_w(px(460.0)).flex().gap(px(10.0));
+    let cost_cards = pair()
         .child(mini_kpi(
             "当前周期已用额度",
             used_pct
@@ -382,16 +381,22 @@ fn render_weekly_capacity_section(
             ),
             match (radar.baseline_4w_usd, radar.delta_vs_baseline_pct) {
                 (Some(b), Some(d)) => format!(
-                    "近{}周基线 {} ({})",
+                    "同套餐近{}周基线 {} ({})",
                     radar.baseline_sample_count.max(1),
                     format_money(Some(b), radar.baseline_4w_cny, currency),
                     format_signed_pct(Some(d))
                 ),
-                _ => "基线建档中（需 ≥2 个有效周期）".to_owned(),
+                (Some(b), None) => format!(
+                    "同套餐近{}周基线 {}",
+                    radar.baseline_sample_count,
+                    format_money(Some(b), radar.baseline_4w_cny, currency)
+                ),
+                _ => "同套餐基线建档中".to_owned(),
             },
             palette.text_info,
             palette,
-        ))
+        ));
+    let token_cards = pair()
         .child(mini_kpi(
             "当前周期已用 Token",
             format_tokens(used_tokens, true),
@@ -415,6 +420,13 @@ fn render_weekly_capacity_section(
             palette.text_good,
             palette,
         ));
+    let kpis = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .gap(px(10.0))
+        .child(cost_cards)
+        .child(token_cards);
 
     // Right axis toggle
     let metric = view.capacity_right_metric;
@@ -488,9 +500,8 @@ fn render_weekly_capacity_section(
             },
         ));
 
-    // Historical cycles table (newest first)
+    // Keep the virtual list in a definite-width column, including below 920px.
     let mut table = div()
-        .min_w(px(920.0))
         .flex_shrink_0()
         .w_full()
         .rounded(px(10.0))
@@ -504,29 +515,24 @@ fn render_weekly_capacity_section(
         div()
             .w_full()
             .bg(palette.bg_surface)
-            .px(px(12.0))
+            .px(px(10.0))
             .py(px(7.0))
             .border_b_1()
             .border_color(palette.border_inner)
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .text_size(px(11.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text_secondary)
-            .child(
-                div()
-                    .w(px(210.0))
-                    .flex_shrink_0()
-                    .child("历史周周期 / 主模型"),
-            )
-            .child(div().w(px(130.0)).flex_shrink_0().child("已用额度"))
+            .child(cycle_period_column().child("周期 / 套餐 / 主模型"))
+            .child(cycle_usage_column().child("已用额度"))
             .child(div().flex_1().text_right().child("等价估值"))
-            .child(div().flex_1().text_right().child("反推 100% 估值"))
-            .child(div().flex_1().text_right().child("已用 Token / 均价"))
-            .child(div().w(px(95.0)).text_right().child("满周 Token"))
-            .child(div().w(px(62.0)).text_right().child("缓存率")),
+            .child(div().flex_1().text_right().child("满周估值"))
+            .child(div().flex_1().text_right().child("Token / 均价"))
+            .child(div().w(px(68.0)).text_right().child("满周 Token"))
+            .child(div().w(px(48.0)).text_right().child("缓存率")),
     );
 
     if radar.history_weeks.is_empty() {
@@ -551,7 +557,7 @@ fn render_weekly_capacity_section(
                 this.render_cycle_row(
                     pt,
                     index,
-                    radar.baseline_4w_usd,
+                    radar.baseline_4w_usd.filter(|_| pt.is_current_plan),
                     bar_dot,
                     fx,
                     currency,
@@ -586,6 +592,7 @@ fn render_weekly_capacity_section(
                 .w_full()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_start()
                 .justify_between()
                 .gap(px(12.0))
@@ -657,13 +664,50 @@ fn render_weekly_capacity_section(
         .child(kpis)
         .child(chart_legend)
         .child(chart)
-        .child(
-            div()
-                .id("cycles-x")
-                .w_full()
-                .overflow_x_scroll()
-                .child(table),
-        )
+        .child(table)
+}
+
+fn cycle_period_column() -> gpui::Div {
+    div()
+        .w(relative(0.23))
+        .min_w(px(154.0))
+        .max_w(px(210.0))
+        .flex_shrink_0()
+}
+
+fn cycle_usage_column() -> gpui::Div {
+    div()
+        .w(relative(0.14))
+        .min_w(px(102.0))
+        .max_w(px(130.0))
+        .flex_shrink_0()
+}
+
+fn cycle_amount(
+    usd: Option<f64>,
+    fx: f64,
+    currency: CurrencyMode,
+    color: gpui::Hsla,
+    weight: FontWeight,
+) -> gpui::Div {
+    if usd.is_none() {
+        return div().text_right().text_color(color).child("—");
+    }
+    render_money_inline(
+        usd,
+        usd.map(|amount| amount * fx),
+        currency,
+        px(11.5),
+        px(11.0),
+        weight,
+        color,
+        color,
+    )
+    .w_full()
+    .flex_wrap()
+    .justify_end()
+    .gap_y(px(0.0))
+    .whitespace_nowrap()
 }
 
 impl MainPanelView {
@@ -680,7 +724,11 @@ impl MainPanelView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = *palette;
-        let cycle_key = format!("{}-{}", pt.cycle_start_ms, pt.cycle_end_ms);
+        let cycle_key = format!(
+            "{}-{}",
+            pt.cycle_start_ms,
+            pt.plan_tier.as_deref().unwrap_or_default()
+        );
         let is_expanded = self.expanded_cycle_key.as_deref() == Some(cycle_key.as_str());
         let key_click = cycle_key.clone();
         let used_tok = pt.used_total_tokens.unwrap_or(pt.used_input_tokens);
@@ -689,7 +737,9 @@ impl MainPanelView {
             .or(pt.inferred_full_week_input_tokens);
         let unit_p = cycle_unit_price_per_m(pt);
         let delta_vs_base = match (pt.inferred_full_week_usd, baseline) {
-            (Some(v), Some(b)) if b > 0.0 => Some(((v - b) / b) * 100.0),
+            (Some(v), Some(b)) if b > 0.0 && pt.max_used_percent >= 10.0 => {
+                Some(((v - b) / b) * 100.0)
+            }
             _ => None,
         };
         let primary_model = pt
@@ -699,6 +749,13 @@ impl MainPanelView {
             .unwrap_or_else(|| "—".to_owned());
 
         let mut badges = div().flex().flex_row().items_center().gap(px(4.0));
+        if let Some(plan) = &pt.plan_tier {
+            badges = badges.child(tiny_tag(
+                plan.to_ascii_uppercase(),
+                palette.bg_surface,
+                palette.text_secondary,
+            ));
+        }
         if pt.is_current {
             badges = badges.child(tiny_tag(
                 "进行中",
@@ -723,7 +780,7 @@ impl MainPanelView {
         let row = div()
             .id(SharedString::from(format!("cycle-row-{rev_idx}")))
             .w_full()
-            .px(px(12.0))
+            .px(px(10.0))
             .py(px(8.0))
             .border_b_1()
             .border_color(palette.border_inner)
@@ -749,13 +806,11 @@ impl MainPanelView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .text_size(px(12.0))
             // Col 1: Range & primary model
             .child(
-                div()
-                    .w(px(210.0))
-                    .flex_shrink_0()
+                cycle_period_column()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -763,6 +818,7 @@ impl MainPanelView {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(5.0))
                             .child(
@@ -783,16 +839,12 @@ impl MainPanelView {
                         div()
                             .text_size(px(10.5))
                             .text_color(palette.text_muted)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
                             .child(primary_model),
                     ),
             )
             // Col 2: Used % bar + requests
             .child(
-                div()
-                    .w(px(130.0))
-                    .flex_shrink_0()
+                cycle_usage_column()
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
@@ -833,38 +885,30 @@ impl MainPanelView {
                     ),
             )
             // Col 3: Used cost
-            .child(
-                div()
-                    .flex_1()
-                    .font_family(mono_font_family())
-                    .text_size(px(11.5))
-                    .text_right()
-                    .text_color(palette.text_primary)
-                    .child(format_money(
-                        Some(pt.used_cost_usd),
-                        Some(pt.used_cost_usd * fx),
-                        currency,
-                    )),
-            )
+            .child(div().flex_1().min_w_0().child(cycle_amount(
+                Some(pt.used_cost_usd),
+                fx,
+                currency,
+                palette.text_primary,
+                FontWeight::NORMAL,
+            )))
             // Col 4: Inferred 100% + delta
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .items_end()
+                    .text_right()
                     .font_family(mono_font_family())
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_info)
-                            .child(format_money(
-                                pt.inferred_full_week_usd,
-                                pt.inferred_full_week_usd.map(|u| u * fx),
-                                currency,
-                            )),
-                    )
+                    .child(cycle_amount(
+                        pt.inferred_full_week_usd,
+                        fx,
+                        currency,
+                        palette.text_info,
+                        FontWeight::MEDIUM,
+                    ))
                     .when_some(delta_vs_base, |el, d| {
                         el.child(
                             div()
@@ -908,7 +952,7 @@ impl MainPanelView {
             // Col 6: Inferred full tokens
             .child(
                 div()
-                    .w(px(95.0))
+                    .w(px(68.0))
                     .font_family(mono_font_family())
                     .text_size(px(11.5))
                     .text_right()
@@ -922,7 +966,7 @@ impl MainPanelView {
             // Col 7: Cache hit %
             .child(
                 div()
-                    .w(px(62.0))
+                    .w(px(48.0))
                     .font_family(mono_font_family())
                     .text_size(px(11.5))
                     .text_right()
@@ -1059,9 +1103,9 @@ fn render_cycle_detail_drawer(
                 .gap(px(8.0))
                 .text_size(px(10.5))
                 .text_color(palette.text_secondary)
-                .child(div().w(px(180.0)).child("模型"))
-                .child(div().w(px(120.0)).child("费用占比"))
-                .child(div().w(px(64.0)).text_right().child("请求"))
+                .child(div().w(px(150.0)).child("模型"))
+                .child(div().w(px(84.0)).child("费用占比"))
+                .child(div().w(px(52.0)).text_right().child("请求"))
                 .child(div().flex_1().text_right().child("Token (占比)"))
                 .child(div().flex_1().text_right().child("等效估值"))
                 .child(div().w(px(76.0)).text_right().child("均价")),
@@ -1087,9 +1131,7 @@ fn render_cycle_detail_drawer(
                     .text_size(px(11.5))
                     .child(
                         div()
-                            .w(px(180.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .w(px(150.0))
                             .text_color(palette.text_primary)
                             .child(format!(
                                 "{} · {}",
@@ -1099,7 +1141,7 @@ fn render_cycle_detail_drawer(
                     )
                     .child(
                         div()
-                            .w(px(120.0))
+                            .w(px(84.0))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1123,7 +1165,9 @@ fn render_cycle_detail_drawer(
                             )
                             .child(
                                 div()
-                                    .w(px(36.0))
+                                    .w(px(42.0))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_right()
                                     .font_family(mono_font_family())
                                     .text_size(px(10.5))
@@ -1133,7 +1177,7 @@ fn render_cycle_detail_drawer(
                     )
                     .child(
                         div()
-                            .w(px(64.0))
+                            .w(px(52.0))
                             .text_right()
                             .font_family(mono_font_family())
                             .text_color(palette.text_secondary)
@@ -1151,18 +1195,13 @@ fn render_cycle_detail_drawer(
                                 m.token_share_pct
                             )),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_right()
-                            .font_family(mono_font_family())
-                            .text_color(palette.text_primary)
-                            .child(format_money(
-                                Some(m.cost_usd),
-                                Some(m.cost_usd * fx),
-                                currency,
-                            )),
-                    )
+                    .child(div().flex_1().min_w_0().child(cycle_amount(
+                        Some(m.cost_usd),
+                        fx,
+                        currency,
+                        palette.text_primary,
+                        FontWeight::NORMAL,
+                    )))
                     .child(
                         div()
                             .w(px(76.0))
@@ -1232,15 +1271,10 @@ fn render_tps_timeline_section(
         .iter()
         .map(|id| SelectOption::new(id.clone(), id.clone()))
         .collect();
-    let tier_options: Vec<SelectOption> = tiers
-        .iter()
-        .map(|&t| SelectOption::new(t.as_str(), tier_label(t)))
-        .collect();
-
     let entity_model = cx.entity().downgrade();
     let entity_tier = cx.entity().downgrade();
 
-    let mut controls = div().flex().flex_row().items_center().gap(px(8.0));
+    let mut controls = div().flex().flex_shrink_0().items_center().gap(px(8.0));
     if !model_options.is_empty() {
         let is_open = view.is_select_open("tps-model");
         controls = controls.child(div().w(px(190.0)).child(render_select(
@@ -1249,7 +1283,7 @@ fn render_tps_timeline_section(
             &model_options,
             is_open,
             false,
-            170.0,
+            190.0,
             palette,
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
@@ -1265,28 +1299,24 @@ fn render_tps_timeline_section(
             },
         )));
     }
-    if tier_options.len() > 1 {
-        let is_open = view.is_select_open("tps-tier");
-        controls = controls.child(div().w(px(120.0)).child(render_select(
+    if tiers.len() > 1 {
+        controls = controls.child(render_tier_select(
             "tps-tier",
-            selected_tier.as_str(),
-            &tier_options,
-            is_open,
-            false,
-            100.0,
+            selected_tier,
+            &tiers,
+            view.is_select_open("tps-tier"),
             palette,
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_select("tps-tier", cx);
             }),
-            move |val, _, cx| {
+            move |tier, cx| {
                 let _ = entity_tier.update(cx, |this, cx| {
-                    this.tps_tier = Some(ServiceTier::parse_loose(&val));
-                    this.open_select = None;
-                    cx.notify();
+                    this.tps_tier = Some(tier);
+                    this.close_select(cx);
                 });
             },
-        )));
+        ));
     }
 
     let chart = RadarPlot::cached(
@@ -1314,6 +1344,7 @@ fn render_tps_timeline_section(
                 .w_full()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
@@ -1443,7 +1474,6 @@ fn render_weekly_bill_section(
     let provider = &snapshot.dashboard.providers[provider_index];
     let count = provider.weekly.len().min(54);
     let mut table = div()
-        .min_w(px(850.0))
         .flex_shrink_0()
         .w_full()
         .rounded(px(10.0))
@@ -1467,13 +1497,13 @@ fn render_weekly_bill_section(
             .text_size(px(11.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text_secondary)
-            .child(div().w(px(230.0)).child("本地自然周"))
-            .child(div().w(px(64.0)).text_right().child("活跃天"))
-            .child(div().w(px(76.0)).text_right().child("请求"))
-            .child(div().flex_1().text_right().child("总 Token"))
-            .child(div().w(px(70.0)).text_right().child("缓存率"))
+            .child(div().w(px(210.0)).child("本地自然周"))
+            .child(div().w(px(45.0)).text_right().child("活跃天"))
+            .child(div().w(px(55.0)).text_right().child("请求"))
+            .child(div().w(px(65.0)).text_right().child("总 Token"))
+            .child(div().w(px(48.0)).text_right().child("缓存率"))
             .child(div().flex_1().text_right().child("等效费用"))
-            .child(div().w(px(90.0)).text_right().child("较上周")),
+            .child(div().w(px(66.0)).text_right().child("较上周")),
     );
 
     if count == 0 {
@@ -1502,9 +1532,10 @@ fn render_weekly_bill_section(
                             && w.week_start.as_str() <= usage_history_from
                             && usage_history_from <= w.week_end.as_str();
                         let mut label_row = div()
-                            .w(px(230.0))
+                            .w(px(210.0))
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(
@@ -1550,7 +1581,7 @@ fn render_weekly_bill_section(
                             .child(label_row)
                             .child(
                                 div()
-                                    .w(px(64.0))
+                                    .w(px(45.0))
                                     .text_right()
                                     .font_family(mono_font_family())
                                     .text_color(palette.text_secondary)
@@ -1558,7 +1589,7 @@ fn render_weekly_bill_section(
                             )
                             .child(
                                 div()
-                                    .w(px(76.0))
+                                    .w(px(55.0))
                                     .text_right()
                                     .font_family(mono_font_family())
                                     .text_color(palette.text_secondary)
@@ -1566,7 +1597,7 @@ fn render_weekly_bill_section(
                             )
                             .child(
                                 div()
-                                    .flex_1()
+                                    .w(px(65.0))
                                     .text_right()
                                     .font_family(mono_font_family())
                                     .text_color(palette.text_primary)
@@ -1574,7 +1605,7 @@ fn render_weekly_bill_section(
                             )
                             .child(
                                 div()
-                                    .w(px(70.0))
+                                    .w(px(48.0))
                                     .text_right()
                                     .font_family(mono_font_family())
                                     .text_color(palette.text_secondary)
@@ -1595,7 +1626,7 @@ fn render_weekly_bill_section(
                             )
                             .child(
                                 div()
-                                    .w(px(90.0))
+                                    .w(px(66.0))
                                     .text_right()
                                     .font_family(mono_font_family())
                                     .text_color(wow_color)
@@ -1641,13 +1672,7 @@ fn render_weekly_bill_section(
                         .child(format!("最近 {count} 周（按周一至周日汇总）")),
                 ),
         )
-        .child(
-            div()
-                .id("weekly-bills-x")
-                .w_full()
-                .overflow_x_scroll()
-                .child(table),
-        )
+        .child(table)
 }
 
 fn mini_kpi(
@@ -1681,8 +1706,6 @@ fn mini_kpi(
                 .text_size(px(15.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(value_color)
-                .overflow_hidden()
-                .whitespace_nowrap()
                 .child(value),
         )
         .child(
@@ -1690,8 +1713,6 @@ fn mini_kpi(
                 .font_family(mono_font_family())
                 .text_size(px(10.5))
                 .text_color(palette.text_muted)
-                .overflow_hidden()
-                .whitespace_nowrap()
                 .child(sub),
         )
 }
@@ -1706,7 +1727,7 @@ fn legend_item(color: gpui::Hsla, label: &'static str) -> gpui::Div {
         .child(label)
 }
 
-fn tiny_tag(text: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> gpui::Div {
+fn tiny_tag(text: impl Into<SharedString>, bg: gpui::Hsla, fg: gpui::Hsla) -> gpui::Div {
     div()
         .rounded(px(4.0))
         .bg(bg)
@@ -1715,5 +1736,5 @@ fn tiny_tag(text: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> gpui::Div {
         .text_size(px(9.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
-        .child(text)
+        .child(text.into())
 }

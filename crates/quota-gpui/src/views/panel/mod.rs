@@ -116,7 +116,7 @@ pub struct MainPanelView {
     pub capacity_right_metric: CapacityRightMetric,
     radar_plots: radar::RadarPlots,
     pub expanded_cycle_key: Option<String>,
-    cycle_list: gpui::ListState,
+    pub(crate) cycle_list: gpui::ListState,
     pub tps_model_id: Option<String>,
     pub tps_tier: Option<ServiceTier>,
     // Tab 3: Providers & Sessions

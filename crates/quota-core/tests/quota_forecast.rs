@@ -1183,6 +1183,14 @@ fn plan_switch_pro_to_plus_preserves_pro_archive_and_does_not_cross_compare_anti
     assert!((plus_cur.max_used_percent - 20.0).abs() < 1e-9);
     assert!((plus_cur.inferred_full_week_usd.unwrap() - 1.025).abs() < 0.01);
 
+    let history = &cdx.anti_nerf.history_weeks;
+    assert_eq!(history.len(), 3);
+    assert!(history[..2].iter().all(|point| {
+        point.plan_tier.as_deref() == Some("pro") && !point.is_current_plan && !point.is_current
+    }));
+    assert_eq!(history[2].plan_tier.as_deref(), Some("plus"));
+    assert!(history[2].is_current_plan && history[2].is_current);
+
     // P2-1: Anti-Nerf must NEVER compare Plus ($1.025) against Pro ($100) baseline!
     assert_eq!(
         cdx.anti_nerf.baseline_4w_usd, None,

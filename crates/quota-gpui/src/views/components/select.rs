@@ -1,7 +1,9 @@
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, ClickEvent, FontWeight, SharedString, Window,
 };
+use quota_core::model::ServiceTier;
 
+use crate::format::tier_label;
 use crate::theme::ThemePalette;
 
 #[derive(Clone, Debug)]
@@ -17,6 +19,33 @@ impl SelectOption {
             label: label.into(),
         }
     }
+}
+
+pub fn render_tier_select(
+    id: &'static str,
+    selected: ServiceTier,
+    tiers: &[ServiceTier],
+    is_open: bool,
+    palette: &ThemePalette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_select: impl Fn(ServiceTier, &mut gpui::App) + Clone + 'static,
+) -> gpui::Div {
+    const WIDTH: f32 = 104.0;
+    let options: Vec<_> = tiers
+        .iter()
+        .map(|&tier| SelectOption::new(tier.as_str(), tier_label(tier)))
+        .collect();
+    div().w(px(WIDTH)).flex_shrink_0().child(render_select(
+        id,
+        selected.as_str(),
+        &options,
+        is_open,
+        false,
+        WIDTH,
+        palette,
+        on_toggle,
+        move |value, _, cx| on_select(ServiceTier::parse_loose(&value), cx),
+    ))
 }
 
 /// Renders a theme-aware dropdown select with a deferred top-layer menu when open.
@@ -92,7 +121,7 @@ pub fn render_select(
         let mut menu_list = div()
             .id(SharedString::from(format!("select-menu-{id}")))
             .occlude()
-            .min_w(px(min_width.max(140.0)))
+            .min_w(px(min_width))
             .max_h(px(260.0))
             .overflow_y_scroll()
             .p(px(4.0))
@@ -111,6 +140,10 @@ pub fn render_select(
             let opt_el = div()
                 .id(SharedString::from(format!("select-opt-{id}-{idx}")))
                 .w_full()
+                // The anchored menu sizes to its contents. Fill its minimum width
+                // minus the 4px padding and 1px border on each side.
+                .min_w(px(min_width - 10.0))
+                .flex_shrink_0()
                 .px(px(9.0))
                 .py(px(6.0))
                 .rounded(px(7.0))
