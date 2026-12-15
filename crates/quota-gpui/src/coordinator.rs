@@ -341,6 +341,9 @@ pub fn run(
                                 s.currency_override = None;
                             }
                             s.config = *saved;
+                            backend
+                                .performance
+                                .set_enabled(s.config.desktop.performance_logging);
                             fullscreen_tx.send_replace(watch_fullscreen(&s.config));
                             s.web_status = status;
                             s.web_error = None;
@@ -936,6 +939,10 @@ pub fn run(
                                     desktop.pill_hover_popover = !desktop.pill_hover_popover;
                                     hide_preview = !desktop.pill_hover_popover;
                                 }
+                                Preference::TogglePerformanceLogging => {
+                                    desktop.performance_logging = !desktop.performance_logging;
+                                    backend.performance.set_enabled(desktop.performance_logging);
+                                }
                                 Preference::ToggleAutostart => {
                                     let next = !s.autostart_enabled;
                                     match platform::set_autostart_enabled(next) {
@@ -1167,6 +1174,7 @@ pub fn run(
                     platform::set_window_visible(native, false, false);
                 }
                 drop(tray);
+                backend.performance.shutdown().await;
                 let _ = cx.update(|cx| cx.quit());
                 return;
             }

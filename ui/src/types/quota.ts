@@ -463,6 +463,7 @@ export interface AppConfig {
     pillY: number | null;
     globalHotkey: string;
     autostart: boolean;
+    performanceLogging: boolean;
     theme: string;
   };
   webServer: {

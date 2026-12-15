@@ -18,6 +18,7 @@ pub struct TrayHost {
     item_pill_tps: CheckMenuItem,
     item_pill_hover: CheckMenuItem,
     item_autostart: CheckMenuItem,
+    item_performance: CheckMenuItem,
     web_items: Option<(CheckMenuItem, MenuItem)>,
     item_theme: MenuItem,
     hotkey_manager: Option<GlobalHotKeyManager>,
@@ -58,6 +59,13 @@ impl TrayHost {
             autostart,
             None,
         );
+        let item_performance = CheckMenuItem::with_id(
+            "performance-log",
+            "本地性能记录（每 5 分钟）",
+            crate::performance::SUPPORTED,
+            config.desktop.performance_logging,
+            None,
+        );
         let item_theme =
             MenuItem::with_id("theme", theme_menu_label(&config.desktop.theme), true, None);
         let item_refresh = MenuItem::with_id("refresh", "立即刷新本地日志", true, None);
@@ -74,6 +82,7 @@ impl TrayHost {
             &item_pill_tps,
             &item_pill_hover,
             &item_autostart,
+            &item_performance,
             &item_theme,
             &item_refresh,
         ])?;
@@ -126,6 +135,9 @@ impl TrayHost {
                 "pill-tps" => HostCommand::ChangePreference(Preference::TogglePillMode),
                 "pill-hover" => HostCommand::ChangePreference(Preference::TogglePillHoverPopover),
                 "autostart" => HostCommand::ChangePreference(Preference::ToggleAutostart),
+                "performance-log" => {
+                    HostCommand::ChangePreference(Preference::TogglePerformanceLogging)
+                }
                 "theme" => HostCommand::ChangePreference(Preference::CycleTheme),
                 "refresh" => HostCommand::ForceRefresh,
                 "web" => HostCommand::ToggleWebServer,
@@ -164,6 +176,7 @@ impl TrayHost {
             item_pill_tps,
             item_pill_hover,
             item_autostart,
+            item_performance,
             web_items,
             item_theme,
             hotkey_manager,
@@ -185,6 +198,8 @@ impl TrayHost {
         self.item_pill_hover
             .set_checked(config.desktop.pill_hover_popover);
         self.item_autostart.set_checked(store.autostart_enabled);
+        self.item_performance
+            .set_checked(config.desktop.performance_logging);
         self.item_theme
             .set_text(theme_menu_label(&config.desktop.theme));
         if let Some((toggle, open)) = &self.web_items {

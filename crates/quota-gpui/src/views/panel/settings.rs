@@ -481,7 +481,26 @@ fn render_general_card(
                     cx.notify();
                 }),
             ),
-            div().flex_1(),
+            div().when(crate::performance::SUPPORTED, |el| {
+                el.child(toggle_row(
+                    "sw-performance-log",
+                    "本地性能记录",
+                    draft.desktop.performance_logging,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.draft.desktop.performance_logging =
+                            !this.draft.desktop.performance_logging;
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .mt(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(palette.text_secondary)
+                        .child("每 5 分钟记录 AI Quota 的读写量、CPU 和内存，保留 30 天。"),
+                )
+            }),
         ));
 
     // Directory overrides

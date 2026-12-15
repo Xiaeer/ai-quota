@@ -69,6 +69,7 @@ pub enum Preference {
     TogglePillMode,
     TogglePillHoverPopover,
     ToggleAutostart,
+    TogglePerformanceLogging,
 }
 
 #[derive(Debug, Clone)]

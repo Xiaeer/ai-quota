@@ -215,6 +215,7 @@ pub struct DesktopConfig {
     pub pill_y: Option<i32>,
     pub global_hotkey: String,
     pub autostart: bool,
+    pub performance_logging: bool,
     pub theme: String, // "dark" | "light" | "system"
 }
 
@@ -232,6 +233,7 @@ impl Default for DesktopConfig {
             pill_y: None,
             global_hotkey: "Alt+Shift+Q".to_string(),
             autostart: false,
+            performance_logging: false,
             theme: "dark".to_string(),
         }
     }
@@ -622,10 +624,12 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(&path, "[desktop]\nshowPill = false\n").unwrap();
         let (base, _) = load_config(Some(&path)).unwrap();
+        assert!(!base.desktop.performance_logging);
         assert_eq!(base.desktop.window_cache.panel_seconds, 60);
         assert_eq!(base.desktop.window_cache.popover_seconds, 180);
 
         let mut edited = base.clone();
+        edited.desktop.performance_logging = true;
         edited.desktop.window_cache.panel_seconds = 0;
         edited.desktop.window_cache.popover_seconds = -1;
         validate_config(&edited).unwrap();

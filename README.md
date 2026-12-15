@@ -117,11 +117,25 @@ AI Quota 按本地快照识别额度窗口。Pro 系列最新快照只报告周�
 | --- | --- |
 | `~/.ai-quota/config.toml` | 桌面偏好、数据源、订阅费用和价格覆盖 |
 | `~/.ai-quota/ledger.sqlite` | 用量记录、额度快照、会话标识和统计历史 |
+| `~/.ai-quota/performance/ai-quota-YYYY-MM-DD.csv` | 可选的桌面进程性能记录，默认关闭 |
 | `~/.gemini/agy-quota-live.json` | Antigravity 的 `statusLine` 写入的实时额度快照 |
 
 `~` 代表当前用户的主目录。完整版的 WebUI 默认关闭，启用后只监听 `127.0.0.1`。手动检查官方价格时，程序会访问公开价格文档，桌面端先显示差异，确认后才保存。
 
 > **反馈问题时请先脱敏。** 账本、配置、CLI 的 JSON 输出和截图可能包含本地路径、会话标识、套餐及用量。请只分享复现问题所需的片段。
+
+<details>
+<summary>怎样在退出或重启后查看 AI Quota 的读写量？</summary>
+
+从 0.1.24 起，右键托盘图标，勾选「本地性能记录（每 5 分钟）」。完整版也可以在「价格表与设置」中开启「本地性能记录」并保存。开关会随配置保留。开启后只记录 AI Quota 桌面进程的计数器和运行标识，文件留在本机，不含会话内容、文件路径或账号信息。
+
+在 Windows 资源管理器地址栏输入 `%USERPROFILE%\.ai-quota\performance` 即可查看每日 CSV。如果设置了 `AI_QUOTA_DATA_DIR`，请打开该目录下的 `performance` 子目录。程序按本地日期追加记录，开启时及跨日后保留最近 30 个自然日。关闭后停止采样，已有记录保留到再次开启时按日期清理。
+
+- 每 5 分钟记录一次。正常退出和关闭记录时会补记最后一段。强制结束、断电或重启时可能缺少最后一段，已保存的记录可在下次开机后查看。
+- 按 `version`、`pid` 和 `session_start` 区分各次运行。将各行的 `read_bytes`、`write_bytes` 分别相加即可得到记录期间的读写总量。`startup` 包含程序启动以来的初始读写量，中途开启时的 `enabled` 行从零起算。
+- Windows 统计进程逻辑 I/O，可能包含缓存命中和其他设备的读写，不能据此推算 SSD 实际写入量。macOS 使用系统提供的进程磁盘 I/O 计数。每行的 `elapsed_ms` 为采样间隔，`cpu_percent` 为该时段按可用逻辑处理器数折算的平均 CPU 占用率，首行留空。`resident_bytes` 为采样时的驻留内存。
+
+</details>
 
 <details>
 <summary>Codex 日志的读取频率与临时文件</summary>

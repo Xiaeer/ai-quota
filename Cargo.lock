@@ -5832,7 +5832,7 @@ dependencies = [
 
 [[package]]
 name = "quota-cli"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "anyhow",
  "clap",
@@ -5844,7 +5844,7 @@ dependencies = [
 
 [[package]]
 name = "quota-core"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5867,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "quota-desktop"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "anyhow",
  "axum",
@@ -5896,7 +5896,7 @@ dependencies = [
 
 [[package]]
 name = "quota-gpui"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "anyhow",
  "axum",
@@ -5907,6 +5907,7 @@ dependencies = [
  "gpui",
  "image",
  "include_dir",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

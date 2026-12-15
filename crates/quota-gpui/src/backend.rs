@@ -26,6 +26,7 @@ use tokio::time::MissedTickBehavior;
 
 #[cfg(feature = "panels")]
 use crate::format::validate_external_url;
+use crate::performance::Recorder;
 use crate::settings::SettingsWriter;
 #[cfg(feature = "panels")]
 use crate::web_server::WebServerManager;
@@ -126,11 +127,13 @@ pub struct Backend {
     pub refresh: UnboundedSender<()>,
     pub rpc: UnboundedSender<PanelRpc>,
     pub settings: SettingsWriter,
+    pub performance: Recorder,
 }
 
 impl Backend {
     pub fn start(hub: WatchHub, config: &AppConfig) -> Self {
         let (event_tx, events) = mpsc::unbounded_channel();
+        let performance = Recorder::start(config.desktop.performance_logging, event_tx.clone());
         let (web, web_rx) = mpsc::unbounded_channel();
         let (refresh, refresh_rx) = mpsc::unbounded_channel();
         let (rpc, rpc_rx) = mpsc::unbounded_channel();
@@ -166,6 +169,7 @@ impl Backend {
             refresh,
             rpc,
             settings,
+            performance,
         }
     }
 }
@@ -254,7 +258,7 @@ async fn countdown(events: UnboundedSender<AppEvent>) {
     }
 }
 
-fn report_error(events: &UnboundedSender<AppEvent>, error: String) {
+pub(crate) fn report_error(events: &UnboundedSender<AppEvent>, error: String) {
     log_error(&error);
     let _ = events.send(AppEvent::Error(error));
 }

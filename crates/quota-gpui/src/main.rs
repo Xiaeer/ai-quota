@@ -4,6 +4,7 @@ mod assets;
 mod backend;
 mod coordinator;
 mod format;
+mod performance;
 mod platform;
 mod settings;
 mod state;
