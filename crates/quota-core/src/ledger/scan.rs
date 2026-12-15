@@ -90,6 +90,9 @@ impl Ledger {
         let previous: i64 = self
             .conn
             .pragma_query_value(None, "cache_size", |r| r.get(0))?;
+        if previous <= -16_384 {
+            return self.write_scan(scope, expected_generation, changes);
+        }
         self.conn.pragma_update(None, "cache_size", -16_384)?;
         let result = self.write_scan(scope, expected_generation, changes);
         // Restore on rollback too. Cache housekeeping cannot invalidate a commit.

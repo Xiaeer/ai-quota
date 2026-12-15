@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
@@ -214,7 +215,7 @@ pub fn build_dashboard_scoped(
 pub(crate) struct DashboardProjection {
     pub dashboard: DashboardViewModel,
     pub pill: PillSnapshot,
-    pub next_rolling_expiry_ms: Option<i64>,
+    pub refresh: HashMap<ProviderId, ProviderRefresh>,
     archive_updates: Vec<(String, WeeklyCycleRecord)>,
 }
 
@@ -237,12 +238,12 @@ pub(crate) fn project_dashboard(
     diagnostics_by_provider: &HashMap<ProviderId, ProviderDiagnostics>,
     revision: u64,
     now_ms: i64,
-    reusable: &[&ProviderView],
+    reusable: &[(&ProviderView, &ProviderRefresh)],
 ) -> Result<DashboardProjection> {
     let usd_to_cny = cfg.usd_to_cny;
     let mut provider_views = Vec::new();
     let mut archive_updates = Vec::new();
-    let mut next_rolling_expiry_ms = None;
+    let mut refresh = HashMap::new();
 
     for pid in [ProviderId::Antigravity, ProviderId::Codex] {
         let enabled = match pid {
@@ -255,8 +256,14 @@ pub(crate) fn project_dashboard(
             .filter(|_| enabled)
             .cloned()
             .unwrap_or_default();
-        if let Some(previous) = reusable.iter().copied().find(|view| view.provider == pid) {
+        if let Some((previous, state)) = reusable
+            .iter()
+            .copied()
+            .find(|(view, _)| view.provider == pid)
+        {
             let mut view = previous.clone();
+            let mut state = state.clone();
+            state.advance_windows(&mut view, cfg, now_ms);
             view.diagnostics = diag;
             if pid == ProviderId::Antigravity {
                 view.diagnostics.statusline_snapshot_at_ms =
@@ -285,6 +292,7 @@ pub(crate) fn project_dashboard(
                     };
                 }
             }
+            refresh.insert(pid, state);
             provider_views.push(view);
             continue;
         }
@@ -293,10 +301,9 @@ pub(crate) fn project_dashboard(
         for record in view.archive_updates {
             archive_updates.push((scope_key.unwrap_or(DEFAULT_SCOPE_KEY).to_owned(), record));
         }
-        next_rolling_expiry_ms = next_rolling_expiry_ms
-            .into_iter()
-            .chain(view.next_rolling_expiry_ms)
-            .min();
+        if enabled {
+            refresh.insert(pid, view.refresh);
+        }
         provider_views.push(view.view);
     }
 
@@ -320,12 +327,12 @@ pub(crate) fn project_dashboard(
     Ok(DashboardProjection {
         dashboard: vm,
         pill,
-        next_rolling_expiry_ms,
+        refresh,
         archive_updates,
     })
 }
 
-fn local_date_at(ms: i64) -> Option<NaiveDate> {
+pub(crate) fn local_date_at(ms: i64) -> Option<NaiveDate> {
     DateTime::<Utc>::from_timestamp_millis(ms).map(|date| date.with_timezone(&Local).date_naive())
 }
 
@@ -336,7 +343,289 @@ fn retained_date(now_ms: i64, cfg: &AppConfig) -> NaiveDate {
 struct ProviderProjection {
     view: ProviderView,
     archive_updates: Vec<WeeklyCycleRecord>,
-    next_rolling_expiry_ms: Option<i64>,
+    refresh: ProviderRefresh,
+}
+
+// Only the time-dependent part of a provider view needs these inputs. They
+// are ordered by timestamp and priced once per generation of ledger data.
+struct WindowInputs {
+    events: Vec<UsageEvent>,
+    costs: Vec<EventCostCalculation>,
+    primary_bucket: Option<String>,
+    today_start_ms: i64,
+}
+
+struct WindowAnalytics {
+    models_this_week: Vec<ModelBreakdownView>,
+    models_5h: Vec<ModelBreakdownView>,
+    models_today: Vec<ModelBreakdownView>,
+    models_rolling_7d: Vec<ModelBreakdownView>,
+    anti_throttle: AntiThrottleView,
+    tps_by_model_tier: Vec<AntiThrottleView>,
+}
+
+impl WindowInputs {
+    fn since(&self, start_ms: i64) -> Range<usize> {
+        self.events
+            .partition_point(|event| event.timestamp_ms < start_ms)..self.events.len()
+    }
+
+    fn aggregate(&self, range: Range<usize>, usd_to_cny: f64) -> UsageAggregateView {
+        let mut usage = AggAcc::default();
+        for idx in range {
+            usage.add(&self.events[idx], &self.costs[idx]);
+        }
+        usage.finish(usd_to_cny)
+    }
+
+    fn analytics(
+        &self,
+        provider: ProviderId,
+        windows: &WindowBundleView,
+        cfg: &AppConfig,
+        now_ms: i64,
+    ) -> WindowAnalytics {
+        let rolling = self.since(now_ms - WEEKLY_MS);
+        let history: Vec<_> = self.events[rolling.clone()].iter().collect();
+        let week_indices: Vec<_> = self
+            .since(windows.this_week_start_ms)
+            .take_while(|&i| self.events[i].timestamp_ms < windows.this_week_end_ms)
+            .filter(|&i| event_belongs_to_account(&self.events[i], self.primary_bucket.as_deref()))
+            .collect();
+        let week: Vec<_> = week_indices.iter().map(|&i| &self.events[i]).collect();
+        let baselines = rolling_tps_baselines(
+            provider,
+            &history,
+            cfg.alerts.throttle_consecutive_samples.max(1),
+        );
+        let models_this_week = build_model_breakdowns(
+            provider,
+            &self.events,
+            &self.costs,
+            week_indices,
+            &baselines,
+            windows.this_week.total_cost_usd,
+            cfg.usd_to_cny,
+            cfg,
+        );
+        let models = |indices: Range<usize>, total| {
+            build_model_breakdowns(
+                provider,
+                &self.events,
+                &self.costs,
+                indices,
+                &baselines,
+                total,
+                cfg.usd_to_cny,
+                cfg,
+            )
+        };
+        let models_rolling_7d = models(rolling, windows.rolling_7d.total_cost_usd);
+        let (primary_model, primary_tier) =
+            select_primary_model(provider, &models_this_week, &models_rolling_7d);
+        let anti_throttle = compute_anti_throttle(
+            provider,
+            &primary_model,
+            primary_tier,
+            &week,
+            &history,
+            now_ms,
+            cfg.alerts.throttle_drop_pct,
+            cfg.alerts.throttle_consecutive_samples,
+        );
+        let tps_by_model_tier =
+            build_tps_timelines(provider, &week, &history, &anti_throttle, now_ms, cfg);
+        WindowAnalytics {
+            models_this_week,
+            models_5h: models(
+                self.since(windows.five_hour_start_ms),
+                windows.five_hour.total_cost_usd,
+            ),
+            models_today: models(
+                self.since(self.today_start_ms),
+                windows.today.total_cost_usd,
+            ),
+            models_rolling_7d,
+            anti_throttle,
+            tps_by_model_tier,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProviderRefresh {
+    pub projected_at_ms: i64,
+    pub rebuild_at_ms: Option<i64>,
+    five_hour_expiry_ms: Option<i64>,
+    seven_day_expiry_ms: Option<i64>,
+    inputs: Option<Arc<WindowInputs>>,
+}
+
+impl ProviderRefresh {
+    fn new(
+        mut inputs: WindowInputs,
+        windows: &WindowBundleView,
+        now_ms: i64,
+        rolling_week: bool,
+        future_event: Option<i64>,
+        future_snapshot: Option<i64>,
+    ) -> Self {
+        // A seven-day expiry can also change this week's totals on a rolling
+        // quota plan. That case needs the archive and forecast calculations.
+        const MAX_CACHED_REQUESTS: usize = 8_192;
+        let five = inputs.since(windows.five_hour_start_ms);
+        let seven = inputs.since(now_ms - WEEKLY_MS);
+        let mut five_hour_expiry_ms = if windows.five_hour_is_quota_aligned {
+            Some(windows.five_hour_start_ms.saturating_add(FIVE_HOUR_MS))
+        } else {
+            inputs.events[five.clone()]
+                .first()
+                .map(|e| expiry(e, FIVE_HOUR_MS))
+        };
+        let mut seven_day_expiry_ms = inputs.events[seven.clone()]
+            .first()
+            .map(|e| expiry(e, WEEKLY_MS));
+        let fixed_end = (!rolling_week && windows.this_week_end_ms > now_ms)
+            .then_some(windows.this_week_end_ms);
+        let mut rebuild_at_ms = [future_event, future_snapshot, fixed_end]
+            .into_iter()
+            .flatten()
+            .min();
+        let earliest = windows
+            .this_week_start_ms
+            .min(inputs.today_start_ms)
+            .min(windows.five_hour_start_ms);
+        let all = inputs.since(earliest.min(now_ms - WEEKLY_MS));
+        let mut keep_from = inputs.events.len();
+        if !rolling_week && all.len() <= MAX_CACHED_REQUESTS && seven_day_expiry_ms.is_some() {
+            keep_from = all.start;
+        } else {
+            rebuild_at_ms = rebuild_at_ms
+                .into_iter()
+                .chain(seven_day_expiry_ms.take())
+                .min();
+        }
+        if !windows.five_hour_is_quota_aligned && five.len() <= MAX_CACHED_REQUESTS {
+            keep_from = keep_from.min(five.start);
+        } else {
+            rebuild_at_ms = rebuild_at_ms
+                .into_iter()
+                .chain(five_hour_expiry_ms.take())
+                .min();
+        }
+        let inputs = (keep_from < inputs.events.len()).then(|| {
+            inputs.events.drain(..keep_from);
+            inputs.costs.drain(..keep_from);
+            inputs.events.shrink_to_fit();
+            inputs.costs.shrink_to_fit();
+            // Summaries already own all session details needed by the dashboard.
+            for event in &mut inputs.events {
+                event.session_title = None;
+                event.session_id = String::new();
+                event.source = String::new();
+            }
+            Arc::new(inputs)
+        });
+        Self {
+            projected_at_ms: now_ms,
+            rebuild_at_ms,
+            five_hour_expiry_ms,
+            seven_day_expiry_ms,
+            inputs,
+        }
+    }
+
+    pub fn next_expiry_ms(&self) -> Option<i64> {
+        [
+            self.rebuild_at_ms,
+            self.five_hour_expiry_ms,
+            self.seven_day_expiry_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn advance_windows(&mut self, view: &mut ProviderView, cfg: &AppConfig, now_ms: i64) {
+        if !view.windows.five_hour_is_quota_aligned {
+            view.windows.five_hour_start_ms = now_ms - FIVE_HOUR_MS;
+        }
+        if view
+            .weekly_quota
+            .as_ref()
+            .is_some_and(|card| card.window_mode == "rolling")
+        {
+            view.windows.this_week_start_ms =
+                view.windows.this_week_start_ms.max(now_ms - WEEKLY_MS);
+        }
+        let Some(inputs) = &self.inputs else { return };
+        let five_due = self.five_hour_expiry_ms.is_some_and(|at| at <= now_ms);
+        let seven_due = self.seven_day_expiry_ms.is_some_and(|at| at <= now_ms);
+        if !five_due && !seven_due {
+            return;
+        }
+        let five = inputs.since(view.windows.five_hour_start_ms);
+        if five_due {
+            view.windows.five_hour = inputs.aggregate(five.clone(), cfg.usd_to_cny);
+            if view
+                .five_hour_quota
+                .as_ref()
+                .is_some_and(|card| card.is_estimated)
+            {
+                view.five_hour_quota = Some(offline_five_hour_card(
+                    view.windows.five_hour.total_cost_usd,
+                    cfg,
+                    now_ms,
+                ));
+            }
+            self.five_hour_expiry_ms = inputs.events[five.clone()]
+                .first()
+                .map(|ev| expiry(ev, FIVE_HOUR_MS));
+        }
+        if seven_due {
+            let seven = inputs.since(now_ms - WEEKLY_MS);
+            view.windows.rolling_7d = inputs.aggregate(seven.clone(), cfg.usd_to_cny);
+            self.seven_day_expiry_ms = inputs.events[seven].first().map(|ev| expiry(ev, WEEKLY_MS));
+            // Every model window and TPS timeline uses the seven-day baseline.
+            let stats = inputs.analytics(view.provider, &view.windows, cfg, now_ms);
+            view.models_this_week = stats.models_this_week;
+            view.models_today = stats.models_today;
+            view.models_5h = stats.models_5h;
+            view.models_rolling_7d = stats.models_rolling_7d;
+            view.anti_throttle = stats.anti_throttle;
+            view.tps_by_model_tier = stats.tps_by_model_tier;
+        } else {
+            let baselines = view
+                .models_rolling_7d
+                .iter()
+                .filter_map(|row| {
+                    row.baseline_7d_tps
+                        .map(|tps| ((row.model_id.clone(), row.service_tier), tps))
+                })
+                .collect();
+            view.models_5h = build_model_breakdowns(
+                view.provider,
+                &inputs.events,
+                &inputs.costs,
+                five,
+                &baselines,
+                view.windows.five_hour.total_cost_usd,
+                cfg.usd_to_cny,
+                cfg,
+            );
+        }
+        if self.five_hour_expiry_ms.is_none() && self.seven_day_expiry_ms.is_none() {
+            self.inputs = None;
+        }
+    }
+}
+
+fn expiry(event: &UsageEvent, period_ms: i64) -> i64 {
+    // The lower bound is inclusive, including requests with the same timestamp.
+    event
+        .timestamp_ms
+        .saturating_add(period_ms)
+        .saturating_add(1)
 }
 
 // Ledger snapshots are ordered by observation time. Select both account
@@ -601,13 +890,7 @@ fn build_provider_view(
     let mut source_map: HashMap<String, (AggAcc, BTreeSet<String>)> = HashMap::new();
     let mut session_map: HashMap<String, SessionAcc> = HashMap::new();
 
-    let mut week_events: Vec<&UsageEvent> = Vec::new();
-    let mut rolling_7d_events: Vec<&UsageEvent> = Vec::new();
-    let mut events_5h_idx: Vec<usize> = Vec::new();
-    let mut events_today_idx: Vec<usize> = Vec::new();
-    let mut events_week_idx: Vec<usize> = Vec::new();
     let mut events_week_at_snap_idx: Vec<usize> = Vec::new();
-    let mut events_7d_idx: Vec<usize> = Vec::new();
 
     let primary_bucket_id = latest_wk
         .map(|s| s.bucket_id.as_str())
@@ -712,11 +995,9 @@ fn build_provider_view(
 
         if ev.timestamp_ms >= five_h_start_ms && ev.timestamp_ms <= future_leeway_ms {
             agg_5h.add(ev, calc);
-            events_5h_idx.push(idx);
         }
         if ev.timestamp_ms >= today_start_ms && ev.timestamp_ms <= future_leeway_ms {
             agg_today.add(ev, calc);
-            events_today_idx.push(idx);
         }
         if belongs_primary
             && ev.timestamp_ms >= week_start_ms
@@ -724,8 +1005,6 @@ fn build_provider_view(
             && ev.timestamp_ms <= future_leeway_ms
         {
             agg_week.add(ev, calc);
-            week_events.push(ev);
-            events_week_idx.push(idx);
         }
         if belongs_primary
             && latest_wk_obs_ms.is_some_and(|obs_ms| {
@@ -737,8 +1016,6 @@ fn build_provider_view(
         }
         if ev.timestamp_ms >= rolling_7d_start_ms && ev.timestamp_ms <= future_leeway_ms {
             agg_7d.add(ev, calc);
-            rolling_7d_events.push(ev);
-            events_7d_idx.push(idx);
         }
     }
 
@@ -752,15 +1029,7 @@ fn build_provider_view(
     let five_hour_quota = match latest_5h {
         Some(snap) => Some(build_quota_card(snap, &snapshots, "fixed", now_ms)),
         None if provider == ProviderId::Antigravity && win_all.requests > 0 => {
-            Some(build_offline_estimated_card(
-                "offline-5h",
-                "5 小时额度 (离线预算估算)",
-                WindowKind::FiveHour,
-                win_5h.total_cost_usd,
-                cfg.antigravity.fallback_five_hour_budget_usd(),
-                None,
-                now_ms,
-            ))
+            Some(offline_five_hour_card(win_5h.total_cost_usd, cfg, now_ms))
         }
         None => None,
     };
@@ -1083,57 +1352,6 @@ fn build_provider_view(
     );
     provider_archive_updates.extend(hydrated_updates);
 
-    // Build model breakdowns per window (with per-model sparkline & 7d baseline)
-    let baselines = rolling_tps_baselines(
-        provider,
-        &rolling_7d_events,
-        cfg.alerts.throttle_consecutive_samples.max(1),
-    );
-    let models_this_week = build_model_breakdowns(
-        provider,
-        &events,
-        &calcs,
-        &events_week_idx,
-        &baselines,
-        win_week.total_cost_usd,
-        usd_to_cny,
-        cfg,
-    );
-    let models_5h = build_model_breakdowns(
-        provider,
-        &events,
-        &calcs,
-        &events_5h_idx,
-        &baselines,
-        win_5h.total_cost_usd,
-        usd_to_cny,
-        cfg,
-    );
-    let models_today = build_model_breakdowns(
-        provider,
-        &events,
-        &calcs,
-        &events_today_idx,
-        &baselines,
-        win_today.total_cost_usd,
-        usd_to_cny,
-        cfg,
-    );
-    let models_rolling_7d = build_model_breakdowns(
-        provider,
-        &events,
-        &calcs,
-        &events_7d_idx,
-        &baselines,
-        win_7d.total_cost_usd,
-        usd_to_cny,
-        cfg,
-    );
-
-    // Choose primary model for Decision 2 & Decision 4
-    let (primary_model, primary_tier) =
-        select_primary_model(provider, &models_this_week, &models_rolling_7d);
-
     let capacity = compute_capacity_estimate(
         win_week.uncached_input_tokens,
         win_week.cache_read_tokens,
@@ -1156,29 +1374,6 @@ fn build_provider_view(
         latest_wk_plan_opt.as_deref(),
         &existing_cycles,
     );
-
-    let anti_throttle = compute_anti_throttle(
-        provider,
-        &primary_model,
-        primary_tier,
-        &week_events,
-        &rolling_7d_events,
-        now_ms,
-        cfg.alerts.throttle_drop_pct,
-        cfg.alerts.throttle_consecutive_samples,
-    );
-    let tps_by_model_tier = if enabled {
-        build_tps_timelines(
-            provider,
-            &week_events,
-            &rolling_7d_events,
-            &anti_throttle,
-            now_ms,
-            cfg,
-        )
-    } else {
-        Vec::new()
-    };
 
     // Build daily, weekly, sessions, sources arrays
     let daily: Vec<DailyPointView> = daily_map
@@ -1289,35 +1484,47 @@ fn build_provider_view(
         .collect();
     sources.sort_by(|a, b| b.cost_usd.total_cmp(&a.cost_usd));
 
-    // The ledger returns events in timestamp order. Rolling windows include their lower bound.
-    let five_hour_expiry = if five_h_aligned {
-        Some(five_h_start_ms.saturating_add(FIVE_HOUR_MS))
-    } else {
-        events_5h_idx.first().map(|&i| {
-            events[i]
-                .timestamp_ms
-                .saturating_add(FIVE_HOUR_MS)
-                .saturating_add(1)
-        })
+    let windows = WindowBundleView {
+        five_hour: win_5h,
+        five_hour_start_ms: five_h_start_ms,
+        five_hour_is_quota_aligned: five_h_aligned,
+        today: win_today,
+        this_week: win_week,
+        this_week_start_ms: week_start_ms,
+        this_week_end_ms: week_end_ms,
+        this_week_is_quota_aligned: week_aligned,
+        rolling_7d: win_7d,
+        all_time: win_all,
     };
-    let week_expiry = rolling_7d_events
-        .first()
-        .map(|ev| ev.timestamp_ms.saturating_add(WEEKLY_MS).saturating_add(1));
+    let eligible_end = events.partition_point(|e| e.timestamp_ms <= future_leeway_ms);
     let future_event = events
-        .get(events.partition_point(|e| e.timestamp_ms <= future_leeway_ms))
+        .get(eligible_end)
         .map(|e| e.timestamp_ms - 5 * 60_000);
     let future_snapshot = snapshots
         .iter()
         .map(|s| s.observed_at_ms)
         .filter(|&ts| ts > now_ms)
         .min();
-    let next_rolling_expiry_ms = [five_hour_expiry, week_expiry, future_event, future_snapshot]
-        .into_iter()
-        .flatten()
-        .min();
+    let mut inputs = WindowInputs {
+        events,
+        costs: calcs,
+        primary_bucket: primary_bucket_id.map(str::to_owned),
+        today_start_ms,
+    };
+    inputs.events.truncate(eligible_end);
+    inputs.costs.truncate(eligible_end);
+    let stats = inputs.analytics(provider, &windows, cfg, now_ms);
+    let refresh = ProviderRefresh::new(
+        inputs,
+        &windows,
+        now_ms,
+        is_rolling_wk,
+        future_event,
+        future_snapshot,
+    );
     Ok(ProviderProjection {
         archive_updates: provider_archive_updates,
-        next_rolling_expiry_ms: next_rolling_expiry_ms.filter(|_| enabled),
+        refresh,
         view: ProviderView {
             provider,
             display_name: provider.display_name().to_string(),
@@ -1332,24 +1539,13 @@ fn build_provider_view(
             secondary_buckets,
             capacity,
             anti_nerf,
-            anti_throttle,
-            tps_by_model_tier,
-            windows: WindowBundleView {
-                five_hour: win_5h,
-                five_hour_start_ms: five_h_start_ms,
-                five_hour_is_quota_aligned: five_h_aligned,
-                today: win_today,
-                this_week: win_week,
-                this_week_start_ms: week_start_ms,
-                this_week_end_ms: week_end_ms,
-                this_week_is_quota_aligned: week_aligned,
-                rolling_7d: win_7d,
-                all_time: win_all,
-            },
-            models_this_week,
-            models_5h,
-            models_today,
-            models_rolling_7d,
+            anti_throttle: stats.anti_throttle,
+            tps_by_model_tier: stats.tps_by_model_tier,
+            windows,
+            models_this_week: stats.models_this_week,
+            models_5h: stats.models_5h,
+            models_today: stats.models_today,
+            models_rolling_7d: stats.models_rolling_7d,
             daily,
             weekly,
             sessions,
@@ -2028,6 +2224,18 @@ fn build_quota_card(
     }
 }
 
+fn offline_five_hour_card(used_usd: f64, cfg: &AppConfig, now_ms: i64) -> QuotaCardView {
+    build_offline_estimated_card(
+        "offline-5h",
+        "5 小时额度 (离线预算估算)",
+        WindowKind::FiveHour,
+        used_usd,
+        cfg.antigravity.fallback_five_hour_budget_usd(),
+        None,
+        now_ms,
+    )
+}
+
 fn build_offline_estimated_card(
     bucket_id: &str,
     label: &str,
@@ -2117,7 +2325,7 @@ fn build_model_breakdowns(
     provider: ProviderId,
     events: &[UsageEvent],
     calcs: &[EventCostCalculation],
-    indices: &[usize],
+    indices: impl IntoIterator<Item = usize>,
     baselines: &HashMap<(String, ServiceTier), f64>,
     window_total_usd: f64,
     usd_to_cny: f64,
@@ -2138,7 +2346,7 @@ fn build_model_breakdowns(
     // The sparkline needs ten points and throttling only inspects the tail.
     let tail_n = cfg.alerts.throttle_consecutive_samples.max(1);
     let mut groups: HashMap<(&str, ServiceTier), ModelGroup> = HashMap::new();
-    for &idx in indices {
+    for idx in indices {
         let ev = &events[idx];
         let calc = &calcs[idx];
         let tier = if provider == ProviderId::Antigravity {

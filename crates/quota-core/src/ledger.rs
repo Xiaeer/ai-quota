@@ -39,6 +39,13 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Keep the working set of repeated dashboard queries on this connection.
+    /// SQLite allocates pages on demand. This does not change the database file.
+    pub(crate) fn configure_watcher_cache(&self) -> Result<()> {
+        self.conn.pragma_update(None, "cache_size", -32_768)?;
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)

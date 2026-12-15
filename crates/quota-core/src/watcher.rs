@@ -5,11 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use chrono::{DateTime, Local, Utc};
+use chrono::Utc;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::aggregator::{archive_completed_cycles_before_prune, project_dashboard};
+use crate::aggregator::{
+    archive_completed_cycles_before_prune, local_date_at, project_dashboard, ProviderRefresh,
+};
 use crate::alerts::{AlertEngine, ALERT_RETENTION_MS};
 use crate::config::{
     default_config_path, default_fetched_pricing_path, default_ledger_path, load_config,
@@ -19,7 +21,8 @@ use crate::forecast::SNAPSHOT_FRESHNESS_MS;
 use crate::ledger::{Ledger, ScanScope};
 use crate::model::{
     AlertEvent, DashboardViewModel, ForecastStatus, FreshnessState, PillSnapshot,
-    ProviderDiagnostics, ProviderId, QuotaCardView, SessionRequestsPage, SessionRequestsQuery,
+    ProviderDiagnostics, ProviderId, ProviderView, QuotaCardView, SessionRequestsPage,
+    SessionRequestsQuery,
 };
 use crate::pricing::{
     preview_official_pricing_update, write_fetched_pricing, PricingCatalog, PricingInputs,
@@ -59,8 +62,7 @@ pub struct QuotaEngine {
     pub latest_dashboard: Option<Arc<DashboardViewModel>>,
     pub latest_pill: Option<Arc<PillSnapshot>>,
     data_generations: HashMap<ProviderId, i64>,
-    last_full_projection_ms: Option<i64>,
-    next_rolling_expiry_ms: Option<i64>,
+    provider_refresh: HashMap<ProviderId, ProviderRefresh>,
 }
 
 impl QuotaEngine {
@@ -102,8 +104,7 @@ impl QuotaEngine {
             latest_dashboard: None,
             latest_pill: None,
             data_generations: HashMap::new(),
-            last_full_projection_ms: None,
-            next_rolling_expiry_ms: None,
+            provider_refresh: HashMap::new(),
         };
         engine.adopt_legacy_scopes();
         Ok(engine)
@@ -170,7 +171,7 @@ impl QuotaEngine {
             self.codex_provider = CodexProvider::from_config(&new_cfg.codex);
         }
         if self.config != new_cfg {
-            self.last_full_projection_ms = None;
+            self.provider_refresh.clear();
         }
         self.config = new_cfg;
         if agy_changed || codex_changed {
@@ -251,8 +252,8 @@ impl QuotaEngine {
                 .iter()
                 .any(|path| paths.contains(&PathBuf::from(normalize_prefix_path(path))))
         }) && self.refresh_pricing();
-        let rebuild_all = force_rebuild || pricing_changed || self.snapshot_needs_refresh(now_ms);
-        let mut any_changed = rebuild_all;
+        let rebuild_all = force_rebuild || pricing_changed || self.dashboard_invalidated(now_ms);
+        let mut any_changed = rebuild_all || self.provider_refresh_due(now_ms);
         let scopes = self.scopes();
         let mut active = Vec::new();
 
@@ -325,24 +326,24 @@ impl QuotaEngine {
             // Record the input generation before reading the dashboard so a concurrent
             // commit is detectable at the next refresh even if it advanced the file cursors.
             let input_generations = self.read_generations(&active)?;
-            // Reuse only committed, generation-matched data. Keep the earliest
-            // previous expiry and bound reuse across successive partial refreshes.
+            // A rolling deadline belongs to one provider. Only reuse a provider's
+            // view and window inputs together, after checking the post-prune generation.
             let mut reusable = Vec::new();
-            if automatic
-                && !rebuild_all
-                && self
-                    .last_full_projection_ms
-                    .is_some_and(|at| (0..OFFLINE_BUDGET_REFRESH_MS).contains(&(now_ms - at)))
-            {
+            if automatic && !rebuild_all {
                 if let Some(previous) = &self.latest_dashboard {
-                    reusable.extend(previous.providers.iter().filter(|view| {
-                        view.enabled
-                            && input_generations
-                                .get(&view.provider)
-                                .is_some_and(|generation| {
-                                    self.data_generations.get(&view.provider) == Some(generation)
-                                })
-                    }));
+                    for view in &previous.providers {
+                        let Some(state) = self.provider_refresh.get(&view.provider) else {
+                            continue;
+                        };
+                        let Some(generation) = input_generations.get(&view.provider) else {
+                            continue;
+                        };
+                        if self.data_generations.get(&view.provider) == Some(generation)
+                            && !provider_needs_rebuild(view, state, now_ms)
+                        {
+                            reusable.push((view, state));
+                        }
+                    }
                 }
             }
             let projection = project_dashboard(
@@ -357,19 +358,7 @@ impl QuotaEngine {
             )?;
             projection.persist_archives(&mut self.ledger)?;
             self.data_generations = input_generations;
-            self.next_rolling_expiry_ms = if reusable.is_empty() {
-                self.last_full_projection_ms = Some(now_ms);
-                projection.next_rolling_expiry_ms
-            } else {
-                self.next_rolling_expiry_ms
-                    .into_iter()
-                    .chain(projection.next_rolling_expiry_ms)
-                    .chain(
-                        self.last_full_projection_ms
-                            .map(|t| t + OFFLINE_BUDGET_REFRESH_MS),
-                    )
-                    .min()
-            };
+            self.provider_refresh = projection.refresh;
             let mut vm = projection.dashboard;
             vm.pricing_revision = self.pricing_revision;
             vm.pricing_warning.clone_from(&self.pricing_warning);
@@ -392,12 +381,34 @@ impl QuotaEngine {
     }
 
     fn snapshot_needs_refresh(&self, now_ms: i64) -> bool {
-        self.next_rolling_expiry_ms
+        self.dashboard_invalidated(now_ms) || self.provider_refresh_due(now_ms)
+    }
+
+    fn dashboard_invalidated(&self, now_ms: i64) -> bool {
+        self.latest_dashboard.as_ref().is_none_or(|vm| {
+            vm.pricing_revision != self.pricing_revision
+                || now_ms < vm.generated_at_ms
+                || local_date_at(vm.generated_at_ms) != local_date_at(now_ms)
+        })
+    }
+
+    fn next_rolling_expiry_ms(&self) -> Option<i64> {
+        self.provider_refresh
+            .values()
+            .filter_map(ProviderRefresh::next_expiry_ms)
+            .min()
+    }
+
+    fn provider_refresh_due(&self, now_ms: i64) -> bool {
+        self.next_rolling_expiry_ms()
             .is_some_and(|expiry| expiry <= now_ms)
-            || self
-                .latest_dashboard
-                .as_ref()
-                .is_none_or(|vm| dashboard_time_state_drifted(vm, now_ms))
+            || self.latest_dashboard.as_ref().is_some_and(|vm| {
+                vm.providers.iter().filter(|view| view.enabled).any(|view| {
+                    self.provider_refresh
+                        .get(&view.provider)
+                        .is_none_or(|state| provider_needs_rebuild(view, state, now_ms))
+                })
+            })
     }
 
     fn scopes(&self) -> HashMap<ProviderId, String> {
@@ -455,54 +466,35 @@ fn card_time_state_drifted(card: &QuotaCardView, now_ms: i64) -> bool {
     {
         return true;
     }
-    false
+    card.forecast
+        .last_estimate
+        .as_ref()
+        .is_some_and(|estimate| estimate.estimated_exhausted_at_ms <= now_ms)
 }
 
-fn dashboard_time_state_drifted(vm: &DashboardViewModel, now_ms: i64) -> bool {
-    if now_ms < vm.generated_at_ms {
-        return true;
-    }
-    let prev_day = DateTime::<Utc>::from_timestamp_millis(vm.generated_at_ms)
-        .map(|dt| dt.with_timezone(&Local).date_naive());
-    let cur_day = DateTime::<Utc>::from_timestamp_millis(now_ms)
-        .map(|dt| dt.with_timezone(&Local).date_naive());
-    if prev_day.is_some() && cur_day.is_some() && prev_day != cur_day {
-        return true;
-    }
-
-    for p in &vm.providers {
-        if !p.enabled {
-            continue;
-        }
-        if let Some(ref c) = p.five_hour_quota {
-            if card_time_state_drifted(c, now_ms)
-                || (c.is_estimated && now_ms - vm.generated_at_ms >= OFFLINE_BUDGET_REFRESH_MS)
-            {
-                return true;
-            }
-        }
-        if let Some(ref c) = p.weekly_quota {
-            if card_time_state_drifted(c, now_ms) {
-                return true;
-            }
-            if c.window_mode == "rolling" && now_ms - vm.generated_at_ms >= SNAPSHOT_FRESHNESS_MS {
-                return true;
-            }
-        }
-        for c in &p.secondary_buckets {
-            if card_time_state_drifted(c, now_ms) {
-                return true;
-            }
-        }
-        if !p.anti_throttle.last_tps_is_stale
-            && p.anti_throttle
-                .last_tps_at_ms
-                .is_some_and(|ts| now_ms - ts > SNAPSHOT_FRESHNESS_MS)
-        {
-            return true;
-        }
-    }
-    false
+fn provider_needs_rebuild(view: &ProviderView, state: &ProviderRefresh, now_ms: i64) -> bool {
+    let elapsed = now_ms - state.projected_at_ms;
+    state.rebuild_at_ms.is_some_and(|at| at <= now_ms)
+        || view.five_hour_quota.as_ref().is_some_and(|card| {
+            card_time_state_drifted(card, now_ms)
+                || (card.is_estimated && elapsed >= OFFLINE_BUDGET_REFRESH_MS)
+        })
+        || view.weekly_quota.as_ref().is_some_and(|card| {
+            card_time_state_drifted(card, now_ms)
+                || (card.window_mode == "rolling" && elapsed >= SNAPSHOT_FRESHNESS_MS)
+        })
+        || view
+            .secondary_buckets
+            .iter()
+            .any(|card| card_time_state_drifted(card, now_ms))
+        || std::iter::once(&view.anti_throttle)
+            .chain(&view.tps_by_model_tier)
+            .any(|series| {
+                !series.last_tps_is_stale
+                    && series
+                        .last_tps_at_ms
+                        .is_some_and(|ts| now_ms - ts > SNAPSHOT_FRESHNESS_MS)
+            })
 }
 
 #[derive(Clone, PartialEq)]
@@ -632,7 +624,7 @@ impl Updates {
             .send_replace(Some(Arc::new(PublishedSnapshots {
                 dashboard: Arc::clone(dashboard),
                 pill: Arc::clone(pill),
-                next_rolling_expiry_ms: engine.next_rolling_expiry_ms,
+                next_rolling_expiry_ms: engine.next_rolling_expiry_ms(),
             })));
         self.deadline_changed.notify_one();
         // Native GPUI and WebUI share the watch snapshot. Only legacy broadcast
@@ -675,6 +667,7 @@ impl WatchHub {
     }
 
     fn start_with_scan(mut engine: QuotaEngine, scan_now: bool) -> Result<Self> {
+        engine.ledger.configure_watcher_cache()?;
         let now_ms = Utc::now().timestamp_millis();
         engine.alert_engine = AlertEngine::with_deliveries(
             engine
@@ -857,8 +850,8 @@ impl WatchHub {
                 )?;
                 Ok((inputs, pricing, warning, projection))
             })?;
-        engine.last_full_projection_ms = None;
-        engine.next_rolling_expiry_ms = projection.next_rolling_expiry_ms;
+        engine.provider_refresh = projection.refresh;
+        engine.data_generations.clear();
         let mut dashboard = projection.dashboard;
         let pill = projection.pill;
         engine.pricing = pricing;
@@ -1152,6 +1145,120 @@ pub fn default_config_location() -> PathBuf {
 mod tests {
     use super::*;
     use crate::pricing::{apply_fetched_pricing_toml, build_pricing_diff_report_with_existing};
+
+    #[test]
+    fn rolling_expirations_reuse_only_unchanged_provider_data() {
+        use crate::forecast::{FIVE_HOUR_MS, WEEKLY_MS};
+        use chrono::{Local, TimeZone};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut config = AppConfig::default();
+        config.codex.codex_home = Some(home.into());
+        config.antigravity.cli_dir = Some(home.join("cli"));
+        config.antigravity.app_dir = Some(home.join("app"));
+        config.antigravity.live_file = Some(home.join("live.json"));
+        let mut engine = QuotaEngine::new(
+            config,
+            home.join("config.toml"),
+            home.join("pricing.toml"),
+            Ledger::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let boundary = now - FIVE_HOUR_MS;
+        let event = |at, tokens, total| {
+            let record = json!({
+                "timestamp": Utc.timestamp_millis_opt(at).unwrap().to_rfc3339(),
+                "type": "event_msg",
+                "payload": {"type": "token_count", "model": "gpt-5.6-sol", "info": {
+                    "last_token_usage": {"input_tokens": tokens, "output_tokens": tokens / 10},
+                    "total_token_usage": {"input_tokens": total, "output_tokens": total / 10}
+                }}
+            });
+            format!("{record}\n")
+        };
+        let sessions = home.join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let path = sessions.join("rollout-2026-12-15-11111111-2222-3333-4444-555555555555.jsonl");
+        let mut lines = event(now - WEEKLY_MS + 30_000, 500, 500)
+            + &event(boundary, 100, 600)
+            + &event(boundary, 200, 800)
+            + &event(boundary + 120_000, 300, 1100);
+        std::fs::write(&path, &lines).unwrap();
+        engine.refresh_inner(RefreshMode::Rebuild, now).unwrap();
+        // Exercise TPS baselines as well as the token and money aggregates.
+        engine
+            .ledger
+            .execute_raw_for_test("UPDATE usage_events SET output_duration_ms = 1000")
+            .unwrap();
+        engine.refresh_inner(RefreshMode::Rebuild, now).unwrap();
+        assert_eq!(engine.next_rolling_expiry_ms(), Some(now + 1));
+        assert_eq!(
+            engine.latest_dashboard.as_ref().unwrap().providers[1]
+                .windows
+                .five_hour
+                .requests,
+            3
+        );
+
+        let check = |engine: &mut QuotaEngine, at, expected| {
+            assert!(engine.refresh_inner(RefreshMode::Automatic, at).unwrap().0);
+            let reference = project_dashboard(
+                &engine.ledger,
+                &engine.pricing,
+                &engine.config,
+                &engine.scopes(),
+                &engine.diagnostics,
+                engine.revision,
+                at,
+                &[],
+            )
+            .unwrap();
+            let actual = &engine.latest_dashboard.as_ref().unwrap().providers[1];
+            assert_eq!(actual.windows.five_hour.uncached_input_tokens, expected);
+            assert_eq!(json!(actual), json!(reference.dashboard.providers[1]));
+        };
+        check(&mut engine, now + 1, 300);
+        assert_eq!(engine.next_rolling_expiry_ms(), Some(now + 30_001));
+        check(&mut engine, now + 30_001, 300);
+        assert_eq!(engine.next_rolling_expiry_ms(), Some(now + 120_001));
+        assert_eq!(
+            engine.provider_refresh[&ProviderId::Codex].projected_at_ms,
+            now
+        );
+
+        lines.push_str(&event(now, 400, 1500));
+        std::fs::write(&path, lines).unwrap();
+        check(&mut engine, now + 70_000, 700);
+        check(&mut engine, now + 120_001, 400);
+        assert_eq!(
+            engine.provider_refresh[&ProviderId::Codex].projected_at_ms,
+            now + 70_000
+        );
+        assert_eq!(
+            engine.provider_refresh[&ProviderId::Antigravity].projected_at_ms,
+            now
+        );
+
+        let mut cfg = engine.config.clone();
+        cfg.pricing.overrides.insert(
+            "gpt-5.6-sol".into(),
+            crate::config::ModelPriceOverride {
+                input_per_m: 100.0,
+                ..Default::default()
+            },
+        );
+        engine.reload_config(cfg, false).unwrap();
+        check(&mut engine, now + 130_000, 400);
+        let codex = &engine.latest_dashboard.as_ref().unwrap().providers[1];
+        assert!((codex.windows.five_hour.total_cost_usd - 0.04).abs() < 1e-9);
+        check(&mut engine, now + FIVE_HOUR_MS + 1, 0);
+    }
 
     #[test]
     fn unrelated_codex_and_live_directory_changes_do_not_schedule_a_sweep() {
