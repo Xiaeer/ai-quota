@@ -24,7 +24,7 @@ use crate::theme::{mono_font_family, ui_font_family, ResolvedTheme, ThemePalette
 use crate::views::components::quota_card::{
     provider_logo_path, render_account_quotas, render_money_inline,
 };
-use crate::views::components::select::render_tier_select;
+use crate::views::components::select::{render_tier_select, SelectLayout};
 use crate::views::sparkline::render_sparkline;
 
 const DEFAULT_TIERS: &[ServiceTier] = &[
@@ -930,6 +930,7 @@ impl PopoverView {
                 shown_tier,
                 &tiers,
                 self.tier_menu_open,
+                SelectLayout::Compact,
                 palette,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -1116,10 +1117,6 @@ impl PopoverView {
             .border_1()
             .border_color(palette.border_subtle)
             .bg(palette.bg_card)
-            .hover(move |s| {
-                s.bg(pal_copy.bg_card_hover)
-                    .border_color(pal_copy.border_strong)
-            })
             .px(px(10.0))
             .py(px(8.0))
             .flex()

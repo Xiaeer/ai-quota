@@ -7,7 +7,7 @@ use quota_core::pricing::PriceOverrideEdit;
 use crate::format::{format_rate_per_m, format_relative_age};
 use crate::state::HostCommand;
 use crate::theme::{mono_font_family, ThemePalette};
-use crate::views::components::select::{render_select, SelectOption};
+use crate::views::components::select::{render_select, SelectLayout, SelectOption};
 use crate::views::components::toggle::render_toggle_switch;
 use crate::views::panel::MainPanelView;
 
@@ -253,7 +253,7 @@ fn render_general_card(
                     &currency_opts,
                     view.is_select_open("set-currency"),
                     false,
-                    180.0,
+                    SelectLayout::Fill(180.0),
                     palette,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
@@ -281,7 +281,7 @@ fn render_general_card(
                     &theme_opts,
                     view.is_select_open("set-theme"),
                     false,
-                    180.0,
+                    SelectLayout::Fill(180.0),
                     palette,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
@@ -307,7 +307,7 @@ fn render_general_card(
                     &pill_mode_opts,
                     view.is_select_open("set-pill-mode"),
                     false,
-                    180.0,
+                    SelectLayout::Fill(180.0),
                     palette,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
@@ -338,7 +338,7 @@ fn render_general_card(
                     &agy_plan_opts,
                     view.is_select_open("set-agy-plan"),
                     false,
-                    180.0,
+                    SelectLayout::Fill(180.0),
                     palette,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
@@ -362,7 +362,7 @@ fn render_general_card(
                     &cdx_plan_opts,
                     view.is_select_open("set-cdx-plan"),
                     false,
-                    180.0,
+                    SelectLayout::Fill(180.0),
                     palette,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
@@ -585,7 +585,7 @@ fn render_window_cache_section(
             &options,
             view.is_select_open(id),
             false,
-            140.0,
+            SelectLayout::Fill(140.0),
             palette,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();

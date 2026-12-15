@@ -266,7 +266,11 @@ impl Render for PillView {
                         .h(px(14.0))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(palette.border_subtle),
+                        .bg(if palette.is_light {
+                            palette.border_subtle
+                        } else {
+                            palette.text_muted
+                        }),
                 );
             }
             let reset_secs = seconds_until(badge.reset_at_ms, now_ms);

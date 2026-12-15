@@ -13,7 +13,7 @@ use crate::format::{
 use crate::state::HostCommand;
 use crate::theme::{mono_font_family, ui_font_family, ThemePalette};
 use crate::views::components::quota_card::render_money_inline;
-use crate::views::components::select::{render_select, SelectOption};
+use crate::views::components::select::{render_select, SelectLayout, SelectOption};
 use crate::views::panel::radar::render_provider_switcher;
 use crate::views::panel::{MainPanelView, SessionOrder};
 
@@ -825,13 +825,13 @@ fn render_sessions_section(
         SelectOption::new("recent", "按最近活动排序"),
     ];
     let entity_order = cx.entity().downgrade();
-    let order_select = column(148.0).child(render_select(
+    let order_select = render_select(
         "session-order",
         view.session_order.as_value(),
         &order_opts,
         view.is_select_open("session-order"),
         false,
-        140.0,
+        SelectLayout::Fit,
         palette,
         cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
@@ -844,7 +844,7 @@ fn render_sessions_section(
                 cx.notify();
             });
         },
-    ));
+    );
 
     let mut table = div()
         .w_full()

@@ -22,7 +22,9 @@ use crate::views::charts::tps_timeline::render_tps_timeline_chart;
 use crate::views::charts::weekly_capacity::{cycle_unit_price_per_m, render_weekly_capacity_chart};
 use crate::views::charts::{daily_heatmap, tps_timeline, weekly_capacity};
 use crate::views::components::quota_card::{provider_logo_path, render_money_inline};
-use crate::views::components::select::{render_select, render_tier_select, SelectOption};
+use crate::views::components::select::{
+    render_select, render_tier_select, SelectLayout, SelectOption,
+};
 use crate::views::panel::{CapacityRightMetric, HeatmapRange, MainPanelView};
 
 // Each plot owns its hover state. Moving across one chart does not invalidate
@@ -1298,13 +1300,13 @@ fn render_tps_timeline_section(
     let mut controls = div().flex().flex_shrink_0().items_center().gap(px(8.0));
     if !model_options.is_empty() {
         let is_open = view.is_select_open("tps-model");
-        controls = controls.child(div().w(px(190.0)).child(render_select(
+        controls = controls.child(render_select(
             "tps-model",
             &selected_model,
             &model_options,
             is_open,
             false,
-            190.0,
+            SelectLayout::Fit,
             palette,
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
@@ -1318,7 +1320,7 @@ fn render_tps_timeline_section(
                     cx.notify();
                 });
             },
-        )));
+        ));
     }
     if tiers.len() > 1 {
         controls = controls.child(render_tier_select(
@@ -1326,6 +1328,7 @@ fn render_tps_timeline_section(
             selected_tier,
             &tiers,
             view.is_select_open("tps-tier"),
+            SelectLayout::Fit,
             palette,
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
