@@ -5,8 +5,9 @@ pub mod radar;
 pub mod settings;
 
 use gpui::{
-    div, img, prelude::*, px, AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, ObjectFit, SharedString, Window,
+    canvas, div, img, point, prelude::*, px, AnyElement, Bounds, Context, Entity, FocusHandle,
+    Focusable, FontWeight, Hsla, KeyDownEvent, ObjectFit, PathBuilder, Pixels, SharedString,
+    Window,
 };
 use quota_core::model::{CurrencyMode, ProviderId, ServiceTier};
 use quota_core::AppConfig;
@@ -58,6 +59,31 @@ impl PanelTab {
 pub enum CapacityRightMetric {
     Tokens,
     UnitPrice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeatmapRange {
+    Days90,
+    Days180,
+    Days365,
+}
+
+impl HeatmapRange {
+    pub fn days(self) -> i64 {
+        match self {
+            HeatmapRange::Days90 => 90,
+            HeatmapRange::Days180 => 180,
+            HeatmapRange::Days365 => 365,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HeatmapRange::Days90 => "90 天",
+            HeatmapRange::Days180 => "180 天",
+            HeatmapRange::Days365 => "365 天",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +140,7 @@ pub struct MainPanelView {
     // Tab 2: Radar & TPS
     pub radar_provider: ProviderId,
     pub capacity_right_metric: CapacityRightMetric,
+    pub heatmap_range: HeatmapRange,
     radar_plots: radar::RadarPlots,
     pub expanded_cycle_key: Option<String>,
     pub(crate) cycle_list: gpui::ListState,
@@ -183,6 +210,7 @@ impl MainPanelView {
             open_select: None,
             radar_provider: ProviderId::Antigravity,
             capacity_right_metric: CapacityRightMetric::Tokens,
+            heatmap_range: HeatmapRange::Days180,
             radar_plots: Default::default(),
             expanded_cycle_key: None,
             cycle_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(80.0)),
@@ -491,7 +519,8 @@ impl Render for MainPanelView {
         let vm = snapshot.as_ref().map(|s| s.dashboard.as_ref());
 
         // Sidebar
-        self.compact = window.viewport_size().width < px(1180.0);
+        let panel_width = window.viewport_size().width;
+        self.compact = panel_width < px(1180.0);
         let sidebar = render_sidebar(self.active_tab, vm, self.compact, &palette, cx);
 
         // Top action bar
@@ -608,9 +637,14 @@ impl Render for MainPanelView {
                 .text_color(palette.text_secondary)
                 .child("正在加载本地账本与额度快照…")
                 .into_any_element(),
-            (PanelTab::Overview, Some(d)) => {
-                overview::render_overview_tab(self, &d.dashboard, currency, &palette, cx)
-            }
+            (PanelTab::Overview, Some(d)) => overview::render_overview_tab(
+                self,
+                &d.dashboard,
+                currency,
+                panel_width,
+                &palette,
+                cx,
+            ),
             (PanelTab::Radar, Some(d)) => radar::render_radar_tab(self, d, currency, &palette, cx),
             (PanelTab::Providers, Some(d)) => {
                 providers::render_providers_tab(self, &d.dashboard, currency, &palette, cx)
@@ -631,7 +665,9 @@ impl Render for MainPanelView {
             .child(top_bar)
             .child(messages)
             .when(self.active_tab == PanelTab::Settings, |col| {
-                col.child(settings::render_save_bar(self, &palette, cx))
+                col.when_some(settings::render_save_bar(self, &palette, cx), |c, bar| {
+                    c.child(bar)
+                })
             })
             .child(body);
 
@@ -683,15 +719,22 @@ fn render_sidebar(
         PanelTab::Settings,
     ];
 
-    let mut nav = div().flex().flex_col().gap(px(4.0)).flex_1();
+    let mut nav = div().flex().flex_col().gap(px(5.0)).flex_1();
     for tab in tabs {
         let is_active = tab == active;
         let id = SharedString::from(format!("nav-{tab:?}"));
+        let icon_color = if is_active {
+            palette.brand_agy_text
+        } else {
+            palette.text_secondary
+        };
         nav = nav.child(
             div()
                 .id(id)
+                .relative()
                 .w_full()
-                .px(px(12.0))
+                .pl(px(12.0))
+                .pr(px(10.0))
                 .py(px(9.0))
                 .rounded(px(10.0))
                 .border_1()
@@ -717,32 +760,53 @@ fn render_sidebar(
                     this.set_tab(tab, cx);
                 }))
                 .flex()
-                .flex_col()
-                .gap(px(1.5))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(10.0))
+                            .bottom(px(10.0))
+                            .w(px(3.0))
+                            .rounded_full()
+                            .bg(palette.brand_agy),
+                    )
+                })
+                .child(render_nav_icon(tab, icon_color))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if is_active {
-                            palette.brand_agy_text
-                        } else {
-                            palette.text_primary
-                        })
-                        .child(tab.nav_label()),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(if is_active {
-                            palette.brand_agy_text
-                        } else {
-                            palette.text_muted
-                        })
-                        .child(tab.nav_sub()),
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_active {
+                                    palette.brand_agy_text
+                                } else {
+                                    palette.text_primary
+                                })
+                                .child(tab.nav_label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(if is_active {
+                                    palette.brand_agy_text
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(tab.nav_sub()),
+                        ),
                 ),
         );
     }
@@ -817,9 +881,23 @@ fn render_sidebar(
                 .text_size(px(10.5))
                 .child(
                     div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_good)
-                        .child("本地账本"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded_full()
+                                .bg(palette.tone_good),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_good)
+                                .child("本地只读账本"),
+                        ),
                 )
                 .child(
                     div()
@@ -834,6 +912,97 @@ fn render_sidebar(
                         .child(format!("更新：{updated}")),
                 ),
         )
+}
+
+fn render_nav_icon(tab: PanelTab, color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let stroke = px(1.55);
+            let p = |x: f32, y: f32| point(px(ox + x), px(oy + y));
+
+            match tab {
+                PanelTab::Overview => {
+                    // Minimal 3-bar analytics icon
+                    let mut b = PathBuilder::stroke(stroke);
+                    b.move_to(p(2.5, 13.5));
+                    b.line_to(p(13.5, 13.5));
+                    b.move_to(p(4.5, 13.5));
+                    b.line_to(p(4.5, 8.5));
+                    b.move_to(p(8.0, 13.5));
+                    b.line_to(p(8.0, 4.0));
+                    b.move_to(p(11.5, 13.5));
+                    b.line_to(p(11.5, 6.5));
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+                PanelTab::Radar => {
+                    // Pulse / trend activity line
+                    let mut b = PathBuilder::stroke(stroke);
+                    b.move_to(p(1.5, 9.0));
+                    b.line_to(p(4.5, 9.0));
+                    b.line_to(p(6.5, 4.0));
+                    b.line_to(p(9.5, 12.5));
+                    b.line_to(p(11.5, 7.5));
+                    b.line_to(p(14.5, 7.5));
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+                PanelTab::Providers => {
+                    // Stacked layers icon
+                    let mut b = PathBuilder::stroke(stroke);
+                    b.move_to(p(8.0, 2.5));
+                    b.line_to(p(14.0, 5.8));
+                    b.line_to(p(8.0, 9.0));
+                    b.line_to(p(2.0, 5.8));
+                    b.line_to(p(8.0, 2.5));
+                    b.move_to(p(2.5, 8.8));
+                    b.line_to(p(8.0, 11.8));
+                    b.line_to(p(13.5, 8.8));
+                    b.move_to(p(2.5, 11.6));
+                    b.line_to(p(8.0, 14.5));
+                    b.line_to(p(13.5, 11.6));
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+                PanelTab::Settings => {
+                    // Minimal 3-row sliders icon
+                    let mut b = PathBuilder::stroke(stroke);
+                    b.move_to(p(2.0, 4.0));
+                    b.line_to(p(14.0, 4.0));
+                    b.move_to(p(2.0, 8.0));
+                    b.line_to(p(14.0, 8.0));
+                    b.move_to(p(2.0, 12.0));
+                    b.line_to(p(14.0, 12.0));
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, color);
+                    }
+                    for (kx, ky) in [(5.5, 4.0), (10.5, 8.0), (6.5, 12.0)] {
+                        let r = px(2.0);
+                        window.paint_quad(
+                            gpui::fill(
+                                Bounds {
+                                    origin: point(px(ox + kx) - r, px(oy + ky) - r),
+                                    size: gpui::size(r * 2.0, r * 2.0),
+                                },
+                                color,
+                            )
+                            .corner_radii(r),
+                        );
+                    }
+                }
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+    .flex_shrink_0()
+    .into_any_element()
 }
 
 fn render_top_bar(

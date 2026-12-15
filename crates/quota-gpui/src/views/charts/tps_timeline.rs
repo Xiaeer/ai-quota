@@ -141,17 +141,42 @@ pub fn render_tps_timeline_chart(
                         },
                         pal.good_soft_bg,
                     ));
+                    for y_edge in [y_hi, y_lo] {
+                        let mut edge = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(4.0)]);
+                        edge.move_to(point(px(plot_x), px(y_edge)));
+                        edge.line_to(point(px(plot_x + plot_w), px(y_edge)));
+                        if let Ok(path) = edge.build() {
+                            window.paint_path(path, pal.good_soft_border);
+                        }
+                    }
+                    let tag = format!(
+                        "P50–P90 ({}–{} t/s)",
+                        format_tps(Some(lo)),
+                        format_tps(Some(hi))
+                    );
+                    let tag_w = tag.len() as f32 * 6.0 + 12.0;
+                    let tag_h = 17.0;
+                    let pill_x = plot_x + 6.0;
+                    let pill_y = plot_y + 2.0;
+                    window.paint_quad(
+                        fill(
+                            Bounds {
+                                origin: point(px(pill_x), px(pill_y)),
+                                size: size(px(tag_w), px(tag_h)),
+                            },
+                            pal.chart_tooltip_bg,
+                        )
+                        .corner_radii(px(4.5))
+                        .border_widths(px(1.0))
+                        .border_color(pal.good_soft_border),
+                    );
                     paint_canvas_text(
-                        format!(
-                            "P50–P90 ({}–{})",
-                            format_tps(Some(lo)),
-                            format_tps(Some(hi))
-                        ),
-                        plot_x + plot_w - 4.0,
-                        y_hi + 2.0,
+                        tag,
+                        pill_x + 6.0,
+                        pill_y + 2.5,
                         10.0,
                         pal.text_good,
-                        TextAlign::Right,
+                        TextAlign::Left,
                         true,
                         window,
                         cx,

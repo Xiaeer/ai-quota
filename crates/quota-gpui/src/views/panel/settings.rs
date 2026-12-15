@@ -32,18 +32,25 @@ pub fn render_save_bar(
     view: &MainPanelView,
     palette: &ThemePalette,
     cx: &mut Context<MainPanelView>,
-) -> gpui::Div {
+) -> Option<gpui::Div> {
     let pal = *palette;
     let dirty = view.is_draft_dirty(cx);
     let saving = view.store.read(cx).config_writes > 0;
+    if !dirty && !saving && view.settings_validation_error.is_none() {
+        return None;
+    }
     let mut card = div()
         .flex_shrink_0()
         .w_full()
         .border_b_1()
-        .border_color(palette.border_subtle)
-        .bg(palette.bg_card)
+        .border_color(if dirty && !saving {
+            palette.warn_soft_border
+        } else {
+            palette.border_subtle
+        })
+        .bg(palette.bg_elevated)
         .px(px(20.0))
-        .py(px(8.0))
+        .py(px(9.0))
         .flex()
         .flex_col()
         .gap(px(6.0))
@@ -64,9 +71,10 @@ pub fn render_save_bar(
                                 .bg(palette.warn_soft_bg)
                                 .border_1()
                                 .border_color(palette.warn_soft_border)
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .text_size(px(10.5))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_warn)
                                 .child("有未保存更改"),
                         )
@@ -151,7 +159,7 @@ pub fn render_save_bar(
         );
     }
 
-    card
+    Some(card)
 }
 
 fn render_general_card(
@@ -209,6 +217,7 @@ fn render_general_card(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -938,6 +947,7 @@ fn render_integrations_card(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -1287,6 +1297,7 @@ fn render_pricing_card(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()

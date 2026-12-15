@@ -9,26 +9,134 @@ use quota_core::model::{CurrencyMode, DashboardViewModel, ProviderView};
 
 use crate::format::{format_money, format_tokens, format_u64_commas};
 use crate::theme::{mono_font_family, ThemePalette};
-use crate::views::charts::math::{build_heatmap_grid, paint_canvas_text, HeatmapCell, TextAlign};
+use crate::views::charts::math::{
+    build_heatmap_grid_days, paint_canvas_text, HeatmapCell, TextAlign,
+};
 
 const LEFT_LABEL_W: f32 = 24.0;
 const TOP_MONTH_H: f32 = 18.0;
-const CELL_GAP: f32 = 3.0;
-pub const CHART_HEIGHT: f32 = 136.0;
+const CELL_GAP: f32 = 3.5;
+const CHART_HEIGHT: f32 = 148.0;
+const FOOTER_HEIGHT: f32 = 24.0;
+const CELL_HEIGHT: f32 = (CHART_HEIGHT - TOP_MONTH_H - 6.0 - CELL_GAP * 6.0) / 7.0;
+
+// Use the same square size for painting and hit testing when a full year
+// needs to fit in a narrower viewport.
+fn cell_side(width: Pixels, columns: usize) -> f32 {
+    let available = f32::from(width) - LEFT_LABEL_W - 6.0;
+    ((available + CELL_GAP) / columns as f32 - CELL_GAP).clamp(6.0, CELL_HEIGHT)
+}
+
+pub fn section_height(beside: bool) -> f32 {
+    if beside {
+        CHART_HEIGHT
+    } else {
+        CHART_HEIGHT + FOOTER_HEIGHT
+    }
+}
 
 pub struct HeatmapGrid {
     columns: Vec<Vec<Option<HeatmapCell>>>,
     max_tokens: u64,
+    active_days: usize,
 }
 
 impl HeatmapGrid {
-    pub fn new(vm: &DashboardViewModel, provider: &ProviderView) -> Self {
-        let (columns, max_tokens) =
-            build_heatmap_grid(&provider.daily, &vm.local_date, &vm.usage_history_from);
+    pub fn new_for_days(vm: &DashboardViewModel, provider: &ProviderView, days: i64) -> Self {
+        let (columns, max_tokens) = build_heatmap_grid_days(
+            &provider.daily,
+            &vm.local_date,
+            &vm.usage_history_from,
+            days,
+        );
+        let active_days = columns
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|cell| cell.total_tokens > 0)
+            .count();
         Self {
             columns,
             max_tokens,
+            active_days,
         }
+    }
+
+    pub fn with_legend(
+        &self,
+        chart: AnyElement,
+        range: &str,
+        beside: bool,
+        palette: &ThemePalette,
+    ) -> AnyElement {
+        let width =
+            LEFT_LABEL_W + (CELL_HEIGHT + CELL_GAP) * self.columns.len() as f32 - CELL_GAP + 6.0;
+        let peak = format_tokens(self.max_tokens, true);
+        let legend = if beside {
+            let metric = |label: String, value: String| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_secondary)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child(value),
+                    )
+            };
+            div()
+                .w(px(228.0))
+                .border_l_1()
+                .border_color(palette.border_inner)
+                .pl(px(24.0))
+                .py(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(metric(
+                    format!("近 {range}活跃"),
+                    format!("{} 天", self.active_days),
+                ))
+                .child(metric("单日峰值".into(), format!("{peak} Token")))
+                .child(color_scale(palette))
+        } else {
+            div()
+                .w(px(width))
+                .max_w_full()
+                .h(px(FOOTER_HEIGHT))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.0))
+                .text_color(palette.text_secondary)
+                .child(format!(
+                    "近 {range}活跃 {} 天 · 单日峰值 {peak} Token",
+                    self.active_days
+                ))
+                .child(color_scale(palette))
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .when(beside, |row| row.flex_row().justify_center().gap(px(32.0)))
+            .when(!beside, |row| row.flex_col())
+            .child(div().w(px(width)).max_w_full().child(chart))
+            .child(legend)
+            .into_any_element()
     }
 }
 
@@ -58,17 +166,9 @@ pub fn render_daily_heatmap_chart(
         move |bounds: Bounds<Pixels>, (), window, cx| {
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-
             let grid_x = ox + LEFT_LABEL_W;
             let grid_y = oy + TOP_MONTH_H;
-            let avail_w = (w - LEFT_LABEL_W - 6.0).max(50.0);
-            let avail_h = (h - TOP_MONTH_H - 6.0).max(50.0);
-
-            let cell_by_w = (avail_w - CELL_GAP * (col_count as f32 - 1.0)) / col_count as f32;
-            let cell_by_h = (avail_h - CELL_GAP * 6.0) / 7.0;
-            let cell = cell_by_w.min(cell_by_h).clamp(6.0, 15.0);
+            let cell = cell_side(bounds.size.width, col_count);
             let step = cell + CELL_GAP;
 
             // Weekday labels on Mon(0), Wed(2), Fri(4), Sun(6)
@@ -116,7 +216,11 @@ pub fn render_daily_heatmap_chart(
                 for (r_idx, slot) in col.iter().enumerate() {
                     let Some(cell_data) = slot else { continue };
                     let y = grid_y + r_idx as f32 * step;
-                    let fill_color = if !cell_data.has_point || cell_data.total_tokens == 0 {
+                    let fill_color = if cell_data.out_of_retention {
+                        let mut faint = pal.heatmap_empty;
+                        faint.a *= 0.42;
+                        faint
+                    } else if !cell_data.has_point || cell_data.total_tokens == 0 {
                         pal.heatmap_empty
                     } else if max_tokens == 0 {
                         pal.heatmap_low
@@ -134,11 +238,9 @@ pub fn render_daily_heatmap_chart(
                         origin: point(px(x), px(y)),
                         size: size(px(cell), px(cell)),
                     };
-                    let mut quad = fill(rect, fill_color).corner_radii(px(2.5));
+                    let mut quad = fill(rect, fill_color).corner_radii(px(3.0));
                     if hovered == Some((c_idx, r_idx)) {
                         quad = quad.border_widths(px(1.5)).border_color(pal.text_primary);
-                    } else if cell_data.out_of_retention {
-                        quad = quad.border_widths(px(0.8)).border_color(pal.border_subtle);
                     }
                     window.paint_quad(quad);
                 }
@@ -157,15 +259,9 @@ pub fn render_daily_heatmap_chart(
             let b = bounds_move.get();
             let ox: f32 = b.origin.x.into();
             let oy: f32 = b.origin.y.into();
-            let w: f32 = b.size.width.into();
-            let h: f32 = b.size.height.into();
             let grid_x = ox + LEFT_LABEL_W;
             let grid_y = oy + TOP_MONTH_H;
-            let avail_w = (w - LEFT_LABEL_W - 6.0).max(50.0);
-            let avail_h = (h - TOP_MONTH_H - 6.0).max(50.0);
-            let cell_by_w = (avail_w - CELL_GAP * (col_count as f32 - 1.0)) / col_count as f32;
-            let cell_by_h = (avail_h - CELL_GAP * 6.0) / 7.0;
-            let cell = cell_by_w.min(cell_by_h).clamp(6.0, 15.0);
+            let cell = cell_side(b.size.width, col_count);
             let step = cell + CELL_GAP;
 
             let mx: f32 = ev.position.x.into();
@@ -195,7 +291,8 @@ pub fn render_daily_heatmap_chart(
     {
         let b = plot_bounds.get();
         let w: f32 = b.size.width.into();
-        let place_left = (c as f32 / col_count as f32) > 0.55;
+        let small = w < 430.0;
+        let place_left = c * 2 > col_count;
         let desc = if cell_data.has_point {
             format!(
                 "{} · {} · {} 次",
@@ -212,9 +309,11 @@ pub fn render_daily_heatmap_chart(
         container = container.child(
             div()
                 .absolute()
-                .top(px(4.0))
-                .when(place_left, |el| el.left(px(LEFT_LABEL_W + 8.0)))
-                .when(!place_left, |el| el.right(px((w * 0.02).max(12.0))))
+                .when(r < 3, |el| el.bottom(px(4.0)))
+                .when(r >= 3, |el| el.top(px(4.0)))
+                .when(place_left, |el| el.left(px(6.0)))
+                .when(!place_left, |el| el.right(px(6.0)))
+                .max_w(px((w - 12.0).max(0.0)))
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(palette.chart_tooltip_border)
@@ -222,9 +321,8 @@ pub fn render_daily_heatmap_chart(
                 .px(px(10.0))
                 .py(px(6.0))
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
+                .when(small, |el| el.flex_col().gap(px(2.0)))
+                .when(!small, |el| el.flex_row().items_center().gap(px(8.0)))
                 .child(
                     div()
                         .font_family(mono_font_family())
@@ -246,13 +344,11 @@ pub fn render_daily_heatmap_chart(
     container.into_any_element()
 }
 
-pub fn render_heatmap_legend(palette: &ThemePalette) -> gpui::Div {
+fn color_scale(palette: &ThemePalette) -> gpui::Div {
     div()
-        .w_full()
         .flex()
         .flex_row()
         .items_center()
-        .justify_end()
         .gap(px(6.0))
         .text_size(px(10.5))
         .text_color(palette.text_muted)

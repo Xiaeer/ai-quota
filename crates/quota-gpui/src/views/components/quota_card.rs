@@ -279,6 +279,9 @@ fn render_quota_card(
     if let Some(fc) = forecast {
         box_el = box_el.child(
             div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .font_family(mono_font_family())
                 .text_size(px(11.0))
                 .text_color(palette.forecast_text_color(card, now_ms))

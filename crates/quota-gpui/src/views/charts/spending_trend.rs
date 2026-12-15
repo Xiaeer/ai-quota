@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, FontWeight, MouseMoveEvent,
-    PathBuilder, Pixels, Window,
+    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, AnyElement,
+    Bounds, Corners, FontWeight, MouseMoveEvent, PathBuilder, Pixels, Window,
 };
 use quota_core::model::{CombinedDailyPoint, CurrencyMode};
 
@@ -127,24 +127,45 @@ pub fn render_spending_trend_chart(
 
                 let agy_h = ((*agy / top_usd).clamp(0.0, 1.0) as f32) * plot_h;
                 let cdx_h = ((*cdx / top_usd).clamp(0.0, 1.0) as f32) * plot_h;
+                let top_cap = Corners {
+                    top_left: px(4.0),
+                    top_right: px(4.0),
+                    bottom_left: px(0.0),
+                    bottom_right: px(0.0),
+                };
 
                 if agy_h > 0.5 {
                     let rect = Bounds {
                         origin: point(px(bar_left), px(bottom_y - agy_h)),
                         size: size(px(bar_w), px(agy_h)),
                     };
-                    let mut quad = fill(rect, pal.chart_bar_agy);
+                    let mut agy_bottom = pal.chart_bar_agy;
+                    agy_bottom.a *= 0.80;
+                    let bg = linear_gradient(
+                        180.0,
+                        linear_color_stop(pal.chart_bar_agy, 0.0),
+                        linear_color_stop(agy_bottom, 1.0),
+                    );
+                    let mut quad = fill(rect, bg);
                     if cdx_h <= 0.5 {
-                        quad = quad.corner_radii(px(3.0));
+                        quad = quad.corner_radii(top_cap);
                     }
                     window.paint_quad(quad);
                 }
                 if cdx_h > 0.5 {
+                    let seam = if agy_h > 0.5 && cdx_h > 3.0 { 1.0 } else { 0.0 };
                     let rect = Bounds {
                         origin: point(px(bar_left), px(bottom_y - agy_h - cdx_h)),
-                        size: size(px(bar_w), px(cdx_h)),
+                        size: size(px(bar_w), px((cdx_h - seam).max(1.0))),
                     };
-                    window.paint_quad(fill(rect, pal.chart_bar_cdx).corner_radii(px(3.0)));
+                    let mut cdx_bottom = pal.chart_bar_cdx;
+                    cdx_bottom.a *= 0.82;
+                    let bg = linear_gradient(
+                        180.0,
+                        linear_color_stop(pal.chart_bar_cdx, 0.0),
+                        linear_color_stop(cdx_bottom, 1.0),
+                    );
+                    window.paint_quad(fill(rect, bg).corner_radii(top_cap));
                 }
 
                 if idx % label_stride == 0 || idx + 1 == count {

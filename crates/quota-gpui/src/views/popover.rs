@@ -4,11 +4,12 @@ use std::rc::Rc;
 
 use chrono::Utc;
 use gpui::{
-    canvas, div, img, prelude::*, px, rgba, AnyElement, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, MouseButton, ObjectFit, SharedString, Window,
+    canvas, div, img, prelude::*, px, relative, rgba, AnyElement, Context, Entity, FocusHandle,
+    Focusable, FontWeight, KeyDownEvent, MouseButton, ObjectFit, SharedString, Window,
 };
 use quota_core::model::{
-    CurrencyMode, ModelBreakdownView, ProviderId, ProviderView, ServiceTier, ThrottleStatus,
+    CurrencyMode, FreshnessState, ModelBreakdownView, ProviderId, ProviderView, ServiceTier,
+    ThrottleStatus,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -54,6 +55,7 @@ pub struct PopoverView {
     tier_menu_open: bool,
     last_window_hovered: bool,
     heights: Rc<PopoverSectionHeights>,
+    body_scroll: gpui::ScrollHandle,
 }
 
 impl PopoverView {
@@ -74,6 +76,7 @@ impl PopoverView {
             tier_menu_open: false,
             last_window_hovered: false,
             heights: Rc::new(PopoverSectionHeights::default()),
+            body_scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -219,16 +222,31 @@ impl Render for PopoverView {
                 .child("本周期用量估值"),
         );
         if let Some(roi) = vm.and_then(|d| d.combined.roi_multiplier) {
+            let paid_back = roi >= 1.0;
             title_row = title_row.child(
                 div()
                     .rounded(px(6.0))
-                    .bg(palette.good_soft_bg)
+                    .border_1()
+                    .border_color(if paid_back {
+                        palette.good_soft_border
+                    } else {
+                        palette.border_inner
+                    })
+                    .bg(if paid_back {
+                        palette.good_soft_bg
+                    } else {
+                        palette.bg_surface
+                    })
                     .px(px(6.0))
                     .py(px(1.5))
                     .font_family(mono_font_family())
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_good)
+                    .text_color(if paid_back {
+                        palette.text_good
+                    } else {
+                        palette.text_secondary
+                    })
                     .child(format!("回本 {roi:.1}×")),
             );
         }
@@ -428,12 +446,22 @@ impl Render for PopoverView {
         }
 
         let cards_col = div()
-            .id("popover-scroll-body")
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
-            .child(cards_stack);
+            .child(
+                div()
+                    .id("popover-scroll-body")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.body_scroll)
+                    .child(cards_stack),
+            )
+            .child(scroll_indicator(
+                self.body_scroll.clone(),
+                palette.text_muted,
+            ));
 
         // Footer
         let status_text = if let Some(err) = &last_error {
@@ -513,6 +541,36 @@ impl Render for PopoverView {
                     .child(footer),
             )
     }
+}
+
+// Paint from the scroll handle after layout so the indicator follows both
+// scrolling and the window's automatic height changes without another timer.
+fn scroll_indicator(scroll: gpui::ScrollHandle, mut color: gpui::Hsla) -> impl IntoElement {
+    color.a *= 0.68;
+    canvas(
+        |_, _, _| (),
+        move |mut bounds, (), window, _| {
+            let overflow: f32 = scroll.max_offset().height.into();
+            let viewport: f32 = bounds.size.height.into();
+            let track = viewport - 8.0;
+            if overflow <= 1.0 || track <= 0.0 {
+                return;
+            }
+            let height = (track * viewport / (viewport + overflow))
+                .max(24.0)
+                .min(track);
+            let offset: f32 = scroll.offset().y.into();
+            let progress = (-offset / overflow).clamp(0.0, 1.0);
+            bounds.origin.y += px(4.0 + (track - height) * progress);
+            bounds.size.height = px(height);
+            window.paint_quad(gpui::fill(bounds, color).corner_radii(px(1.5)));
+        },
+    )
+    .absolute()
+    .right(px(4.0))
+    .top(px(0.0))
+    .h_full()
+    .w(px(3.0))
 }
 
 impl PopoverView {
@@ -887,19 +945,19 @@ impl PopoverView {
             ));
         }
 
-        // Decision rows box
+        // Decision rows recessed surface (flattened without extra outer border clutter)
         let decisions = div()
             .w_full()
             .rounded(px(8.0))
-            .border_1()
-            .border_color(palette.border_inner)
             .bg(palette.bg_surface)
             .px(px(10.0))
+            .py(px(2.0))
             .flex()
             .flex_col()
             .child(render_decision_row(
                 "容量",
                 false,
+                true,
                 palette,
                 div()
                     .flex()
@@ -926,6 +984,7 @@ impl PopoverView {
             .child(render_decision_row(
                 "防降额",
                 true,
+                false,
                 palette,
                 div()
                     .flex()
@@ -985,6 +1044,7 @@ impl PopoverView {
             .child(render_decision_row(
                 "防限速",
                 true,
+                false,
                 palette,
                 div()
                     .flex()
@@ -1046,6 +1106,9 @@ impl PopoverView {
                     ),
             ));
 
+        let is_empty_provider =
+            provider.freshness == FreshnessState::Empty && unique_ids.is_empty();
+
         let mut card = div()
             .w_full()
             .flex_shrink_0()
@@ -1058,14 +1121,32 @@ impl PopoverView {
                     .border_color(pal_copy.border_strong)
             })
             .px(px(10.0))
-            .py(px(7.0))
+            .py(px(8.0))
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .child(title_bar)
-            .child(quota_grid)
-            .child(model_row)
-            .child(decisions);
+            .child(quota_grid);
+
+        if is_empty_provider {
+            card = card.child(
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .bg(palette.bg_surface)
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .text_size(px(11.0))
+                    .text_color(palette.text_muted)
+                    .child(if codex {
+                        "暂未读取到 Codex 本地日志，可在主面板「设置」中检查目录。"
+                    } else {
+                        "暂未读取到 Antigravity 实时额度，请在设置中启用 statusLine 桥接。"
+                    }),
+            );
+        } else {
+            card = card.child(model_row).child(decisions);
+        }
 
         if expanded {
             card = card.child(render_details(provider, active, models, palette));
@@ -1078,20 +1159,23 @@ impl PopoverView {
 fn render_decision_row(
     label: &'static str,
     border_top: bool,
+    align_top: bool,
     palette: &ThemePalette,
     content: impl IntoElement,
 ) -> impl IntoElement {
     let mut row = div()
         .flex()
         .flex_row()
-        .items_center()
+        .when(align_top, |r| r.items_start())
+        .when(!align_top, |r| r.items_center())
         .justify_between()
         .gap(px(8.0))
-        .py(px(4.0))
+        .py(px(4.5))
         .child(
             div()
                 .w(px(42.0))
                 .flex_shrink_0()
+                .when(align_top, |d| d.pt(px(1.5)))
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
@@ -1102,6 +1186,14 @@ fn render_decision_row(
         row = row.border_t_1().border_color(palette.border_inner);
     }
     row
+}
+
+fn render_detail_group_title(title: &'static str, palette: &ThemePalette) -> gpui::Div {
+    div()
+        .text_size(px(10.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.text_muted)
+        .child(title)
 }
 
 fn render_details(
@@ -1117,7 +1209,8 @@ fn render_details(
         .flex()
         .flex_col()
         .gap(px(5.0))
-        .text_size(px(11.0));
+        .text_size(px(11.0))
+        .child(render_detail_group_title("Token 计费拆解", palette));
 
     if let Some(stats) = active.map(|a| &a.stats) {
         let rows = [
@@ -1234,10 +1327,11 @@ fn render_details(
         let mut list = div()
             .border_t_1()
             .border_color(palette.border_inner)
-            .pt(px(5.0))
+            .pt(px(6.0))
             .flex()
             .flex_col()
-            .gap(px(3.0));
+            .gap(px(3.5))
+            .child(render_detail_group_title("本周其他模型", palette));
         for m in others {
             list = list.child(
                 div()
@@ -1247,6 +1341,7 @@ fn render_details(
                     .gap(px(6.0))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -1277,33 +1372,41 @@ fn render_details(
         let mut list = div()
             .border_t_1()
             .border_color(palette.border_inner)
-            .pt(px(5.0))
+            .pt(px(6.0))
             .flex()
             .flex_col()
-            .gap(px(3.0));
+            .gap(px(4.0))
+            .child(render_detail_group_title("分模型实时额度", palette));
         for b in &provider.secondary_buckets {
             let win = match b.window_kind {
                 quota_core::model::WindowKind::Weekly => "周",
                 quota_core::model::WindowKind::FiveHour => "5h",
                 quota_core::model::WindowKind::Other => "额度",
             };
-            let right = if b.disabled {
+            let rem = b.remaining_percent;
+            let bar_frac = rem.map_or(0.0, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
+            let bar_color = match rem {
+                Some(v) if v <= 15.0 => palette.tone_danger,
+                Some(v) if v <= 40.0 => palette.tone_warn,
+                Some(_) => palette.tone_good,
+                None => palette.tone_empty,
+            };
+            let pct_text = if b.disabled {
                 "未启用".to_string()
             } else {
-                let pct = b
-                    .remaining_percent
-                    .map(|v| format!("{v:.1}%"))
-                    .unwrap_or_else(|| "—".to_string());
-                format!("{pct} · {}", freshness_label(b.freshness))
+                rem.map(|v| format!("{v:.0}%"))
+                    .unwrap_or_else(|| "—".to_string())
             };
             list = list.child(
                 div()
                     .flex()
                     .flex_row()
+                    .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -1312,10 +1415,42 @@ fn render_details(
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
                             .flex_shrink_0()
-                            .font_family(mono_font_family())
-                            .text_color(palette.text_secondary)
-                            .child(right),
+                            .gap(px(6.0))
+                            .when(!b.disabled && rem.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .w(px(36.0))
+                                        .h(px(4.5))
+                                        .rounded_full()
+                                        .bg(palette.bg_track)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(bar_frac))
+                                                .rounded_full()
+                                                .bg(bar_color),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .text_right()
+                                    .font_family(mono_font_family())
+                                    .text_color(palette.text_primary)
+                                    .child(pct_text),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(palette.freshness_color(b.freshness))
+                                    .child(freshness_label(b.freshness)),
+                            ),
                     ),
             );
         }

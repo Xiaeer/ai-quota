@@ -122,18 +122,20 @@ pub struct HeatmapCell {
     pub out_of_retention: bool,
 }
 
-/// Builds a 53-week × 7-row (Monday=0..Sunday=6) grid ending on `local_date`.
-pub fn build_heatmap_grid(
+/// Builds a Monday-aligned week-column × 7-row heatmap grid covering `days` calendar days ending on `local_date`.
+pub fn build_heatmap_grid_days(
     daily: &[DailyPointView],
     local_date: &str,
     usage_history_from: &str,
+    days: i64,
 ) -> (Vec<Vec<Option<HeatmapCell>>>, u64) {
+    let span = days.max(7);
     let end_date = NaiveDate::parse_from_str(local_date, "%Y-%m-%d")
         .unwrap_or_else(|_| chrono::Local::now().date_naive());
-    let start_date = end_date - Duration::days(364);
+    let start_date = end_date - Duration::days(span - 1);
     let by_date: HashMap<&str, &DailyPointView> =
         daily.iter().map(|d| (d.date.as_str(), d)).collect();
-    let max_tokens = daily.iter().map(|d| d.total_tokens).max().unwrap_or(0);
+    let mut max_tokens = 0;
 
     // Align first week column to Monday.
     let leading_blanks = start_date.weekday().num_days_from_monday() as usize;
@@ -145,9 +147,11 @@ pub fn build_heatmap_grid(
         let out_of_retention = point.is_none()
             && !usage_history_from.is_empty()
             && date_str.as_str() < usage_history_from;
+        let total_tokens = point.map_or(0, |p| p.total_tokens);
+        max_tokens = max_tokens.max(total_tokens);
         flat.push(Some(HeatmapCell {
             date: date_str,
-            total_tokens: point.map_or(0, |p| p.total_tokens),
+            total_tokens,
             cost_usd: point.map_or(0.0, |p| p.cost_usd),
             cost_cny: point.map_or(0.0, |p| p.cost_cny),
             requests: point.map_or(0, |p| p.requests),
@@ -157,7 +161,7 @@ pub fn build_heatmap_grid(
         cur += Duration::days(1);
     }
 
-    let mut cols = Vec::with_capacity(53);
+    let mut cols = Vec::with_capacity(((span as usize) + 7) / 7 + 1);
     let mut cells = flat.into_iter();
     while cells.len() > 0 {
         let column = (0..7).map(|_| cells.next().flatten()).collect();
@@ -211,8 +215,8 @@ mod tests {
     }
 
     #[test]
-    fn heatmap_grid_contains_365_days_ending_on_local_date() {
-        let daily = vec![DailyPointView {
+    fn heatmap_ranges_end_on_local_date_and_exclude_future_usage() {
+        let mut daily = vec![DailyPointView {
             date: "2026-12-13".into(),
             cost_usd: 12.5,
             cost_cny: 90.0,
@@ -222,17 +226,22 @@ mod tests {
             requests: 20,
             cache_hit_rate_pct: 80.0,
         }];
-        let (cols, max_tok) = build_heatmap_grid(&daily, "2026-12-13", "2026-09-14");
-        assert_eq!(max_tok, 500_000);
-        let cells: Vec<&HeatmapCell> = cols
-            .iter()
-            .flat_map(|c| c.iter())
-            .filter_map(Option::as_ref)
-            .collect();
-        assert_eq!(cells.len(), 365);
-        assert_eq!(cells.last().unwrap().date, "2026-12-13");
-        assert!(cells.last().unwrap().has_point);
-        assert!(!cells.last().unwrap().out_of_retention);
-        assert!(cells.first().unwrap().out_of_retention);
+        daily.push(DailyPointView {
+            date: "2026-12-14".into(),
+            total_tokens: 900_000,
+            ..daily[0].clone()
+        });
+        for days in [90, 180, 365] {
+            let (cols, max_tok) = build_heatmap_grid_days(&daily, "2026-12-13", "2026-09-14", days);
+            assert_eq!(max_tok, 500_000);
+            assert!(cols.iter().all(|column| column.len() == 7));
+            let cells: Vec<_> = cols.iter().flatten().flatten().collect();
+            assert_eq!(cells.len(), days as usize);
+            let last = cells.last().unwrap();
+            assert_eq!(last.date, "2026-12-13");
+            assert!(last.has_point);
+            assert!(!last.out_of_retention);
+            assert_eq!(cells[0].out_of_retention, days > 90);
+        }
     }
 }

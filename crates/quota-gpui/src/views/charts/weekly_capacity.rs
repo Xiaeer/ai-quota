@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, FontWeight, MouseMoveEvent,
-    PathBuilder, Pixels, Point, Window,
+    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, AnyElement,
+    Bounds, Corners, FontWeight, MouseMoveEvent, PathBuilder, Pixels, Point, Window,
 };
 use quota_core::model::{CurrencyMode, ProviderId, WeeklyCyclePoint};
 
@@ -34,7 +34,6 @@ pub fn render_weekly_capacity_chart(
     provider: ProviderId,
     weeks: &[WeeklyCyclePoint],
     baseline_usd: Option<f64>,
-    baseline_count: usize,
     fx: f64,
     currency: CurrencyMode,
     right_metric: CapacityRightMetric,
@@ -192,7 +191,19 @@ pub fn render_weekly_capacity_chart(
                         origin: point(px(cx_col - bar_w * 0.5), px(bottom_y - bar_h)),
                         size: size(px(bar_w), px(bar_h)),
                     };
-                    window.paint_quad(fill(rect, bar_color).corner_radii(px(3.0)));
+                    let mut bar_bottom = bar_color;
+                    bar_bottom.a *= 0.76;
+                    let bg = linear_gradient(
+                        180.0,
+                        linear_color_stop(bar_color, 0.0),
+                        linear_color_stop(bar_bottom, 1.0),
+                    );
+                    window.paint_quad(fill(rect, bg).corner_radii(Corners {
+                        top_left: px(4.0),
+                        top_right: px(4.0),
+                        bottom_left: px(0.0),
+                        bottom_right: px(0.0),
+                    }));
                 }
                 let cy = bottom_y - ((*cache_pct / 100.0).clamp(0.0, 1.0) as f32) * plot_h;
                 cache_pts.push(point(px(cx_col), px(cy)));
@@ -218,7 +229,7 @@ pub fn render_weekly_capacity_chart(
                 }
             }
 
-            // Baseline reference line
+            // Keep the value in the legend so data series can cross the baseline freely.
             if let Some(base) = baseline_usd.filter(|v| v.is_finite() && *v > 0.0) {
                 let by = bottom_y - ((base / top_left).clamp(0.0, 1.0) as f32) * plot_h;
                 let mut ref_line = PathBuilder::stroke(px(1.4)).dash_array(&[px(5.0), px(4.0)]);
@@ -227,22 +238,6 @@ pub fn render_weekly_capacity_chart(
                 if let Ok(path) = ref_line.build() {
                     window.paint_path(path, pal.text_good);
                 }
-                let tag = format!(
-                    "同套餐近{}周基线 {}",
-                    baseline_count.max(1),
-                    format_money_compact(base, fx, currency)
-                );
-                paint_canvas_text(
-                    tag,
-                    plot_x + 6.0,
-                    (by - 14.0).max(plot_y),
-                    10.0,
-                    pal.text_good,
-                    TextAlign::Left,
-                    true,
-                    window,
-                    cx,
-                );
             }
 
             // Cache hit rate solid line (amber/warn)
@@ -257,7 +252,7 @@ pub fn render_weekly_capacity_chart(
                 }
             }
             for &pt in &cache_pts {
-                let r = px(2.8);
+                let r = px(3.2);
                 window.paint_quad(
                     fill(
                         Bounds {
@@ -266,7 +261,9 @@ pub fn render_weekly_capacity_chart(
                         },
                         pal.spark_warn,
                     )
-                    .corner_radii(r),
+                    .corner_radii(r)
+                    .border_widths(px(1.0))
+                    .border_color(pal.chart_tooltip_bg),
                 );
             }
 
@@ -283,7 +280,7 @@ pub fn render_weekly_capacity_chart(
                 }
             }
             for &pt in &valid_right {
-                let r = px(2.8);
+                let r = px(3.2);
                 window.paint_quad(
                     fill(
                         Bounds {
@@ -292,7 +289,9 @@ pub fn render_weekly_capacity_chart(
                         },
                         pal.chart_line_tokens,
                     )
-                    .corner_radii(r),
+                    .corner_radii(r)
+                    .border_widths(px(1.0))
+                    .border_color(pal.chart_tooltip_bg),
                 );
             }
         },

@@ -216,6 +216,13 @@ impl Render for PillView {
             return outer.child(strip);
         }
 
+        let pill_border = if hovered {
+            palette.border_strong
+        } else if palette.is_light {
+            rgba(0x0f172a2c).into()
+        } else {
+            palette.border_subtle
+        };
         let mut body = div()
             .size_full()
             .flex()
@@ -227,11 +234,7 @@ impl Render for PillView {
             .rounded_full()
             .bg(palette.bg_pill)
             .border_1()
-            .border_color(if hovered {
-                palette.border_strong
-            } else {
-                palette.border_subtle
-            })
+            .border_color(pill_border)
             .overflow_hidden();
 
         if providers.is_empty() {
@@ -255,7 +258,17 @@ impl Render for PillView {
             return outer.child(body);
         }
 
-        for badge in providers {
+        for (idx, badge) in providers.iter().enumerate() {
+            if idx > 0 {
+                body = body.child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(palette.border_subtle),
+                );
+            }
             let reset_secs = seconds_until(badge.reset_at_ms, now_ms);
             let expired = badge.freshness == FreshnessState::Expired || reset_secs == Some(0);
             let pct = if expired {
@@ -296,7 +309,6 @@ impl Render for PillView {
 
             let mut item = div()
                 .flex()
-                .flex_1()
                 .min_w_0()
                 .flex_row()
                 .items_center()
@@ -304,7 +316,7 @@ impl Render for PillView {
                 .gap(px(3.5))
                 .child(
                     img(embedded_image(logo_path))
-                        .size(px(18.0))
+                        .size(px(16.5))
                         .flex_shrink_0()
                         .object_fit(ObjectFit::Contain),
                 );
@@ -313,7 +325,7 @@ impl Render for PillView {
                 item = item.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.0))
+                        .text_size(px(10.5))
                         .text_color(palette.text_secondary)
                         .child(badge.window_label.clone()),
                 );
@@ -323,7 +335,7 @@ impl Render for PillView {
                 div()
                     .flex_shrink_0()
                     .font_family(mono_font_family())
-                    .text_size(px(13.0))
+                    .text_size(px(12.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.pill_text_color(tone))
                     .child(match pct {
@@ -336,8 +348,11 @@ impl Render for PillView {
                 item = item.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.5))
-                        .text_color(palette.text_secondary)
+                        .rounded(px(3.5))
+                        .bg(palette.bg_surface)
+                        .px(px(2.5))
+                        .text_size(px(9.5))
+                        .text_color(palette.text_muted)
                         .child(if stale { "旧" } else { "估" }),
                 );
             }
@@ -348,16 +363,21 @@ impl Render for PillView {
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
+                        .pl(px(1.5))
                         .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .text_color(palette.text_secondary)
+                        .text_size(px(10.0))
+                        .text_color(if old_tps {
+                            palette.text_muted
+                        } else {
+                            palette.text_secondary
+                        })
                         .child(detail_text),
                 );
             } else if !mode_tps && let Some(v) = pct {
                 let frac = (v / 100.0).clamp(0.0, 1.0) as f32;
                 item = item.child(
                     div()
-                        .h(px(6.0))
+                        .h(px(5.5))
                         .w(px(22.0))
                         .flex_shrink_0()
                         .rounded_full()

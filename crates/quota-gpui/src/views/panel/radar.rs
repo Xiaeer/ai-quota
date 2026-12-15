@@ -12,19 +12,18 @@ use quota_core::model::{
 
 use crate::assets::embedded_image;
 use crate::format::{
-    anti_nerf_label, format_cycle_range, format_money, format_rate_per_m, format_signed_pct,
-    format_signed_pp, format_tokens, format_tps, format_u64_commas, throttle_label, tier_label,
+    anti_nerf_label, format_cycle_range, format_money, format_money_compact, format_rate_per_m,
+    format_signed_pct, format_signed_pp, format_tokens, format_tps, format_u64_commas,
+    throttle_label, tier_label,
 };
 use crate::theme::{mono_font_family, ThemePalette};
-use crate::views::charts::daily_heatmap::{
-    render_daily_heatmap_chart, render_heatmap_legend, HeatmapGrid,
-};
+use crate::views::charts::daily_heatmap::{render_daily_heatmap_chart, HeatmapGrid};
 use crate::views::charts::tps_timeline::render_tps_timeline_chart;
 use crate::views::charts::weekly_capacity::{cycle_unit_price_per_m, render_weekly_capacity_chart};
 use crate::views::charts::{daily_heatmap, tps_timeline, weekly_capacity};
 use crate::views::components::quota_card::{provider_logo_path, render_money_inline};
 use crate::views::components::select::{render_select, render_tier_select, SelectOption};
-use crate::views::panel::{CapacityRightMetric, MainPanelView};
+use crate::views::panel::{CapacityRightMetric, HeatmapRange, MainPanelView};
 
 // Each plot owns its hover state. Moving across one chart does not invalidate
 // the other canvases. Keep only a weak reference to the published frame.
@@ -39,7 +38,7 @@ pub(super) struct RadarPlots {
 enum PlotKind {
     Capacity(CapacityRightMetric),
     Tps(Option<usize>),
-    Heatmap,
+    Heatmap { range: HeatmapRange, beside: bool },
 }
 
 struct RadarPlot {
@@ -92,7 +91,7 @@ impl RadarPlot {
         let height = match kind {
             PlotKind::Capacity(_) => weekly_capacity::CHART_HEIGHT,
             PlotKind::Tps(_) => tps_timeline::CHART_HEIGHT,
-            PlotKind::Heatmap => daily_heatmap::CHART_HEIGHT,
+            PlotKind::Heatmap { beside, .. } => daily_heatmap::section_height(beside),
         };
         gpui::AnyView::from(entity.clone()).cached(
             gpui::StyleRefinement::default()
@@ -126,7 +125,6 @@ impl gpui::Render for RadarPlot {
                     provider.provider,
                     &radar.history_weeks,
                     radar.baseline_4w_usd,
-                    radar.baseline_sample_count,
                     vm.usd_to_cny,
                     self.currency,
                     metric,
@@ -150,12 +148,12 @@ impl gpui::Render for RadarPlot {
                     hover,
                 )
             }
-            PlotKind::Heatmap => {
-                let grid = self
-                    .grid
-                    .get_or_insert_with(|| Rc::new(HeatmapGrid::new(vm, provider)));
+            PlotKind::Heatmap { range, beside } => {
+                let grid = self.grid.get_or_insert_with(|| {
+                    Rc::new(HeatmapGrid::new_for_days(vm, provider, range.days()))
+                });
                 let entity = cx.entity().downgrade();
-                render_daily_heatmap_chart(
+                let chart = render_daily_heatmap_chart(
                     grid,
                     self.currency,
                     self.cell,
@@ -169,7 +167,8 @@ impl gpui::Render for RadarPlot {
                             }
                         });
                     },
-                )
+                );
+                grid.with_legend(chart, range.label(), beside, &self.palette)
             }
         }
     }
@@ -483,22 +482,44 @@ fn render_weekly_capacity_section(
         ProviderId::Antigravity => palette.chart_bar_agy,
         ProviderId::Codex => palette.chart_bar_cdx,
     };
-    let chart_legend = div()
+    let mut chart_legend = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(14.0))
+        .gap_x(px(14.0))
+        .gap_y(px(4.0))
         .text_size(px(11.0))
         .text_color(palette.text_secondary)
-        .child(legend_item(bar_dot, "反推 100% 周估值"))
-        .child(legend_item(palette.spark_warn, "缓存命中率 (%)"))
+        .child(legend_item(bar_dot, "反推 100% 周估值（左轴）"))
+        .child(legend_item(palette.spark_warn, "缓存命中率 (0–100%)"))
         .child(legend_item(
             palette.chart_line_tokens,
             match metric {
-                CapacityRightMetric::Tokens => "反推满周 Token",
-                CapacityRightMetric::UnitPrice => "综合均价 ($/M)",
+                CapacityRightMetric::Tokens => "反推满周 Token（右轴）",
+                CapacityRightMetric::UnitPrice => "综合均价 $/M（右轴）",
             },
         ));
+    if let Some(base) = radar.baseline_4w_usd.filter(|v| v.is_finite() && *v > 0.0) {
+        // Use a dashed sample to distinguish this reference from the green Codex bars.
+        let sample = div()
+            .flex()
+            .gap(px(2.0))
+            .children((0..3).map(|_| div().w(px(5.0)).h(px(1.5)).bg(palette.text_good)));
+        chart_legend = chart_legend.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_color(palette.text_good)
+                .child(sample)
+                .child(format!(
+                    "近{}周基线 {}",
+                    radar.baseline_sample_count.max(1),
+                    format_money_compact(base, fx, currency)
+                )),
+        );
+    }
 
     // Keep the virtual list in a definite-width column, including below 920px.
     let mut table = div()
@@ -582,6 +603,7 @@ fn render_weekly_capacity_section(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -1264,8 +1286,7 @@ fn render_tps_timeline_section(
         .map(|i| &entries[i])
         .unwrap_or(&provider.anti_throttle);
 
-    let (tps_bg, tps_border, tps_fg) =
-        palette.throttle_colors(active_tps.status, active_tps.last_tps_is_stale);
+    let (tps_bg, tps_border, tps_fg) = palette.throttle_colors(active_tps.status, false);
 
     let model_options: Vec<SelectOption> = model_ids
         .iter()
@@ -1335,6 +1356,7 @@ fn render_tps_timeline_section(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -1378,7 +1400,22 @@ fn render_tps_timeline_section(
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(tps_fg)
                                         .child(throttle_label(active_tps.status)),
-                                ),
+                                )
+                                .when(active_tps.last_tps_is_stale, |row| {
+                                    row.child(
+                                        div()
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(palette.warn_soft_border)
+                                            .bg(palette.warn_soft_bg)
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_warn)
+                                            .child("旧样本"),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -1408,16 +1445,58 @@ fn render_heatmap_section(
     palette: &ThemePalette,
     cx: &mut Context<MainPanelView>,
 ) -> gpui::Div {
-    let usage_history_from = &snapshot.dashboard.usage_history_from;
+    let pal = *palette;
+    let range = view.heatmap_range;
+    let vm = &snapshot.dashboard;
+    let usage_history_from = &vm.usage_history_from;
+    let beside = range == HeatmapRange::Days90 || (range == HeatmapRange::Days180 && !view.compact);
     let chart = RadarPlot::cached(
         &mut view.radar_plots.heatmap,
         snapshot,
         index,
         currency,
         palette,
-        PlotKind::Heatmap,
+        PlotKind::Heatmap { range, beside },
         cx,
     );
+
+    let range_btn = |target: HeatmapRange, id: &'static str| {
+        let active = range == target;
+        div()
+            .id(id)
+            .px(px(9.0))
+            .py(px(3.5))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if active {
+                pal.brand_agy_soft
+            } else {
+                gpui::transparent_black()
+            })
+            .text_size(px(11.0))
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
+                pal.brand_agy_text
+            } else {
+                pal.text_secondary
+            })
+            .hover(move |s| {
+                if active {
+                    s.bg(pal.brand_agy_soft_hover)
+                } else {
+                    s.bg(pal.bg_surface_hover).text_color(pal.text_primary)
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.heatmap_range = target;
+                cx.notify();
+            }))
+            .child(target.label())
+    };
 
     div()
         .w_full()
@@ -1425,6 +1504,7 @@ fn render_heatmap_section(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -1433,36 +1513,49 @@ fn render_heatmap_section(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(10.0))
                 .child(
                     div()
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child("365 天用量热力图"),
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("每日用量热力图"),
+                        )
+                        .when(!usage_history_from.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(px(11.0))
+                                    .text_color(palette.text_muted)
+                                    .child(format!("账本起始 {usage_history_from}")),
+                            )
+                        }),
                 )
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .text_color(palette.text_muted)
-                        .child(if usage_history_from.is_empty() {
-                            "按本地自然日统计总 Token".to_owned()
-                        } else {
-                            format!("账本留存起始：{usage_history_from}")
-                        }),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .p(px(2.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .bg(palette.bg_surface)
+                        .child(range_btn(HeatmapRange::Days90, "heatmap-90d"))
+                        .child(range_btn(HeatmapRange::Days180, "heatmap-180d"))
+                        .child(range_btn(HeatmapRange::Days365, "heatmap-365d")),
                 ),
         )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(chart)
-                .child(render_heatmap_legend(palette)),
-        )
+        .child(chart)
 }
 
 fn render_weekly_bill_section(
@@ -1648,6 +1741,7 @@ fn render_weekly_bill_section(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -1717,14 +1811,14 @@ fn mini_kpi(
         )
 }
 
-fn legend_item(color: gpui::Hsla, label: &'static str) -> gpui::Div {
+fn legend_item(color: gpui::Hsla, label: impl Into<SharedString>) -> gpui::Div {
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(5.0))
         .child(div().w(px(9.0)).h(px(9.0)).rounded(px(2.5)).bg(color))
-        .child(label)
+        .child(label.into())
 }
 
 fn tiny_tag(text: impl Into<SharedString>, bg: gpui::Hsla, fg: gpui::Hsla) -> gpui::Div {

@@ -7,11 +7,12 @@ use quota_core::model::{
 };
 
 use crate::format::{
-    format_duration_ms, format_money, format_month_day_time, format_month_day_time_sec,
-    format_rate_per_m, format_tokens, format_tps, format_u64_commas, format_usd, tier_label,
+    format_duration_ms, format_month_day_time, format_month_day_time_sec, format_rate_per_m,
+    format_tokens, format_tps, format_u64_commas, format_usd, tier_label,
 };
 use crate::state::HostCommand;
-use crate::theme::{mono_font_family, ThemePalette};
+use crate::theme::{mono_font_family, ui_font_family, ThemePalette};
+use crate::views::components::quota_card::render_money_inline;
 use crate::views::components::select::{render_select, SelectOption};
 use crate::views::panel::radar::render_provider_switcher;
 use crate::views::panel::{MainPanelView, SessionOrder};
@@ -60,7 +61,12 @@ pub fn render_providers_tab(
         .flex_col()
         .gap(px(14.0))
         .child(switcher)
-        .child(render_windows_table(provider, currency, palette))
+        .child(render_windows_table(
+            provider,
+            currency,
+            view.compact,
+            palette,
+        ))
         .child(render_models_table(
             view,
             provider,
@@ -75,12 +81,108 @@ pub fn render_providers_tab(
         .into_any_element()
 }
 
+// Give headers and rows identical, non-shrinking numeric columns. The label
+// column (or the two cost columns in the window summary) gets the remaining space.
+fn column(width: f32) -> gpui::Div {
+    div().w(px(width)).flex_shrink_0()
+}
+
+fn cost_column(compact: bool) -> gpui::Div {
+    column(if compact { 82.0 } else { 136.0 }).text_right()
+}
+
+fn table_amount(
+    usd: f64,
+    cny: f64,
+    currency: CurrencyMode,
+    compact: bool,
+    palette: &ThemePalette,
+    savings: bool,
+) -> gpui::Div {
+    let (weight, color) = if savings {
+        (FontWeight::NORMAL, palette.text_good)
+    } else {
+        (FontWeight::SEMIBOLD, palette.text_primary)
+    };
+    render_money_inline(
+        Some(usd),
+        Some(cny),
+        currency,
+        px(11.5),
+        px(10.5),
+        weight,
+        color,
+        palette.text_secondary,
+    )
+    .w_full()
+    .whitespace_nowrap()
+    .gap_y(px(0.0))
+    .when(compact, |row| row.flex_col().items_end())
+    .when(!compact, |row| row.flex_wrap().justify_end())
+}
+
+struct CellTooltip {
+    text: SharedString,
+    palette: ThemePalette,
+}
+
+impl Render for CellTooltip {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(440.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(self.palette.border_subtle)
+            .bg(self.palette.bg_elevated)
+            .shadow(self.palette.card_shadow())
+            .font_family(ui_font_family())
+            .text_size(px(12.0))
+            .text_color(self.palette.text_primary)
+            .child(self.text.clone())
+    }
+}
+
+fn labeled_cell(
+    id: (&'static str, usize),
+    text: String,
+    palette: ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(1.5))
+        .tooltip(move |_, cx| {
+            cx.new(|_| CellTooltip {
+                text: text.clone().into(),
+                palette,
+            })
+            .into()
+        })
+}
+
+fn cell_line() -> gpui::Div {
+    // Using nowrap here would cache GPUI's first (intrinsic) measurement,
+    // which may have zero width while the flex container is being sized.
+    div().w_full().line_clamp(1).text_ellipsis()
+}
+
 fn render_windows_table(
     provider: &ProviderView,
     currency: CurrencyMode,
+    compact: bool,
     palette: &ThemePalette,
 ) -> gpui::Div {
     let w = &provider.windows;
+    let gap = px(if compact { 8.0 } else { 12.0 });
+    let label_col = || column(if compact { 132.0 } else { 154.0 });
+    let requests_col = || column(if compact { 52.0 } else { 58.0 }).text_right();
+    let tokens_col = || column(if compact { 58.0 } else { 68.0 }).text_right();
+    let cache_col = || column(if compact { 60.0 } else { 72.0 }).text_right();
+    let tps_col = || column(if compact { 64.0 } else { 72.0 }).text_right();
+    let cost_col = || div().flex_1().min_w_0().text_right();
     let rows: [(&str, Option<&str>, &UsageAggregateView); 5] = [
         (
             "本 5 小时周期",
@@ -119,32 +221,33 @@ fn render_windows_table(
             .w_full()
             .bg(palette.bg_surface)
             .px(px(12.0))
-            .py(px(7.0))
+            .py(px(7.5))
             .border_b_1()
             .border_color(palette.border_inner)
             .flex()
             .flex_row()
-            .gap(px(8.0))
+            .gap(gap)
             .text_size(px(11.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text_secondary)
-            .child(div().w(px(175.0)).child("统计窗口"))
-            .child(div().w(px(72.0)).text_right().child("请求"))
-            .child(div().flex_1().text_right().child("总输入"))
-            .child(div().w(px(76.0)).text_right().child("缓存命中率"))
-            .child(div().flex_1().text_right().child("总输出"))
-            .child(div().w(px(82.0)).text_right().child("均值 TPS"))
-            .child(div().flex_1().text_right().child("缓存节省"))
-            .child(div().flex_1().text_right().child("等效费用")),
+            .child(label_col().child("统计窗口"))
+            .child(requests_col().child("请求"))
+            .child(tokens_col().child("总输入"))
+            .child(cache_col().child("缓存命中率"))
+            .child(tokens_col().child("总输出"))
+            .child(tps_col().child("均值 TPS"))
+            .child(cost_col().child("缓存节省"))
+            .child(cost_col().child("等效费用")),
     );
 
-    for (label, tag, agg) in rows {
-        let mut name_cell = div()
-            .w(px(175.0))
+    let pal = *palette;
+    for (row_idx, (label, tag, agg)) in rows.into_iter().enumerate() {
+        let mut name_cell = label_col()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .flex_wrap()
+            .gap_x(px(6.0))
             .child(
                 div()
                     .text_size(px(12.0))
@@ -171,80 +274,63 @@ fn render_windows_table(
             div()
                 .w_full()
                 .px(px(12.0))
-                .py(px(7.5))
+                .py(px(8.0))
                 .border_b_1()
                 .border_color(palette.border_inner)
+                .when(row_idx % 2 == 1, |el| el.bg(palette.bg_surface))
+                .hover(move |s| s.bg(pal.bg_surface_hover))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(gap)
                 .text_size(px(11.5))
                 .child(name_cell)
                 .child(
-                    div()
-                        .w(px(72.0))
-                        .text_right()
+                    requests_col()
                         .font_family(mono_font_family())
                         .text_color(palette.text_secondary)
                         .child(format_u64_commas(agg.requests)),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .text_right()
+                    tokens_col()
                         .font_family(mono_font_family())
                         .text_color(palette.text_primary)
                         .child(format_tokens(agg.total_input_tokens, true)),
                 )
                 .child(
-                    div()
-                        .w(px(76.0))
-                        .text_right()
+                    cache_col()
                         .font_family(mono_font_family())
                         .text_color(palette.text_warn)
                         .child(format!("{:.1}%", agg.cache_hit_rate_pct)),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .text_right()
+                    tokens_col()
                         .font_family(mono_font_family())
                         .text_color(palette.text_primary)
                         .child(format_tokens(agg.output_tokens, true)),
                 )
                 .child(
-                    div()
-                        .w(px(82.0))
-                        .text_right()
+                    tps_col()
                         .font_family(mono_font_family())
                         .text_color(palette.text_secondary)
                         .child(format!("{} t/s", format_tps(agg.avg_tps))),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_right()
-                        .font_family(mono_font_family())
-                        .text_color(palette.text_good)
-                        .child(format_money(
-                            Some(agg.cache_savings_usd),
-                            Some(agg.cache_savings_cny),
-                            currency,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_right()
-                        .font_family(mono_font_family())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(format_money(
-                            Some(agg.total_cost_usd),
-                            Some(agg.total_cost_cny),
-                            currency,
-                        )),
-                ),
+                .child(cost_col().child(table_amount(
+                    agg.cache_savings_usd,
+                    agg.cache_savings_cny,
+                    currency,
+                    compact,
+                    palette,
+                    true,
+                )))
+                .child(cost_col().child(table_amount(
+                    agg.total_cost_usd,
+                    agg.total_cost_cny,
+                    currency,
+                    compact,
+                    palette,
+                    false,
+                ))),
         );
     }
 
@@ -254,6 +340,7 @@ fn render_windows_table(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -278,6 +365,14 @@ fn render_models_table(
 ) -> gpui::Div {
     let pal = *palette;
     let models = &provider.models_this_week;
+    let compact = view.compact;
+    let gap = px(if compact { 8.0 } else { 10.0 });
+    let tier_col = || column(124.0);
+    let requests_col = || column(52.0).text_right();
+    let input_col = || column(if compact { 74.0 } else { 78.0 }).text_right();
+    let output_col = || column(if compact { 58.0 } else { 62.0 }).text_right();
+    let tps_col = || column(if compact { 91.0 } else { 96.0 }).text_right();
+    let share_col = || column(46.0).text_right();
 
     let mut table = div()
         .w_full()
@@ -293,23 +388,23 @@ fn render_models_table(
             .w_full()
             .bg(palette.bg_surface)
             .px(px(12.0))
-            .py(px(7.0))
+            .py(px(7.5))
             .border_b_1()
             .border_color(palette.border_inner)
             .flex()
             .flex_row()
-            .gap(px(8.0))
+            .gap(gap)
             .text_size(px(11.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text_secondary)
-            .child(div().w(px(210.0)).child("模型（点击展开计费明细）"))
-            .child(div().w(px(126.0)).child("档位 / 来源"))
-            .child(div().w(px(64.0)).text_right().child("请求"))
-            .child(div().flex_1().text_right().child("输入 / 缓存率"))
-            .child(div().w(px(82.0)).text_right().child("输出"))
-            .child(div().w(px(106.0)).text_right().child("TPS (上次/均)"))
-            .child(div().w(px(58.0)).text_right().child("占比"))
-            .child(div().flex_1().text_right().child("等效金额")),
+            .child(div().flex_1().min_w_0().child("模型（点击展开计费明细）"))
+            .when(!compact, |row| row.child(tier_col().child("档位 / 来源")))
+            .child(requests_col().child("请求"))
+            .child(input_col().child("输入 / 缓存率"))
+            .child(output_col().child("输出"))
+            .child(tps_col().child("TPS (上次/均)"))
+            .child(share_col().child("占比"))
+            .child(cost_column(compact).child("等效金额")),
     );
 
     if models.is_empty() {
@@ -326,6 +421,61 @@ fn render_models_table(
             let expanded = view.expanded_model_key.as_deref() == Some(key.as_str());
             let key_click = key.clone();
             let (src_bg, src_fg) = pricing_source_colors(&m.pricing_source, palette);
+            let badges = || {
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .rounded(px(4.0))
+                            .bg(palette.bg_surface)
+                            .border_1()
+                            .border_color(palette.border_inner)
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .text_size(px(10.0))
+                            .text_color(palette.text_secondary)
+                            .child(tier_label(m.service_tier)),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(4.0))
+                            .bg(src_bg)
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .text_size(px(10.0))
+                            .text_color(src_fg)
+                            .child(m.pricing_source.clone()),
+                    )
+            };
+            let model = labeled_cell(
+                ("model-name", idx),
+                format!("{}\n{}", m.display_name, m.model_id),
+                pal,
+            )
+            .flex_1()
+            .min_w_0()
+            .child(
+                cell_line()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_primary)
+                    .child(format!(
+                        "{} {}",
+                        if expanded { "▾" } else { "▸" },
+                        m.display_name
+                    )),
+            )
+            .child(
+                cell_line()
+                    .font_family(mono_font_family())
+                    .text_size(px(10.0))
+                    .text_color(palette.text_muted)
+                    .child(m.model_id.clone()),
+            )
+            .when(compact, |cell| cell.child(badges()));
 
             table = table.child(
                 div()
@@ -353,78 +503,18 @@ fn render_models_table(
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(gap)
                     .text_size(px(11.5))
+                    .child(model)
+                    .when(!compact, |row| row.child(tier_col().child(badges())))
                     .child(
-                        div()
-                            .w(px(210.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.5))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(format!(
-                                        "{} {}",
-                                        if expanded { "▾" } else { "▸" },
-                                        m.display_name
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.0))
-                                    .text_color(palette.text_muted)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(m.model_id.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(126.0))
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .rounded(px(4.0))
-                                    .bg(palette.bg_surface)
-                                    .border_1()
-                                    .border_color(palette.border_inner)
-                                    .px(px(5.0))
-                                    .py(px(0.5))
-                                    .text_size(px(10.0))
-                                    .text_color(palette.text_secondary)
-                                    .child(tier_label(m.service_tier)),
-                            )
-                            .child(
-                                div()
-                                    .rounded(px(4.0))
-                                    .bg(src_bg)
-                                    .px(px(5.0))
-                                    .py(px(0.5))
-                                    .text_size(px(10.0))
-                                    .text_color(src_fg)
-                                    .child(m.pricing_source.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(64.0))
-                            .text_right()
+                        requests_col()
                             .font_family(mono_font_family())
                             .text_color(palette.text_secondary)
                             .child(format_u64_commas(m.stats.requests)),
                     )
                     .child(
-                        div()
-                            .flex_1()
+                        input_col()
                             .flex()
                             .flex_col()
                             .items_end()
@@ -442,17 +532,13 @@ fn render_models_table(
                             ),
                     )
                     .child(
-                        div()
-                            .w(px(82.0))
-                            .text_right()
+                        output_col()
                             .font_family(mono_font_family())
                             .text_color(palette.text_primary)
                             .child(format_tokens(m.stats.output_tokens, true)),
                     )
                     .child(
-                        div()
-                            .w(px(106.0))
-                            .text_right()
+                        tps_col()
                             .font_family(mono_font_family())
                             .text_size(px(11.0))
                             .text_color(palette.text_secondary)
@@ -463,30 +549,25 @@ fn render_models_table(
                             )),
                     )
                     .child(
-                        div()
-                            .w(px(58.0))
-                            .text_right()
+                        share_col()
                             .font_family(mono_font_family())
                             .text_color(palette.text_secondary)
                             .child(format!("{:.1}%", m.cost_share_pct)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_right()
-                            .font_family(mono_font_family())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child(format_money(
-                                Some(m.stats.total_cost_usd),
-                                Some(m.stats.total_cost_cny),
-                                currency,
-                            )),
-                    ),
+                    .child(cost_column(compact).child(table_amount(
+                        m.stats.total_cost_usd,
+                        m.stats.total_cost_cny,
+                        currency,
+                        compact,
+                        palette,
+                        false,
+                    ))),
             );
 
             if expanded {
-                table = table.child(render_model_price_details(m, fx, currency, palette));
+                table = table.child(render_model_price_details(
+                    m, fx, currency, compact, palette,
+                ));
             }
         }
     }
@@ -497,6 +578,7 @@ fn render_models_table(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -531,6 +613,7 @@ fn render_model_price_details(
     m: &ModelBreakdownView,
     fx: f64,
     currency: CurrencyMode,
+    compact: bool,
     palette: &ThemePalette,
 ) -> gpui::Div {
     let tc = &m.stats.token_costs;
@@ -554,6 +637,7 @@ fn render_model_price_details(
         bucket_row = bucket_row.child(
             div()
                 .flex_1()
+                .min_w_0()
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(palette.border_inner)
@@ -570,12 +654,19 @@ fn render_model_price_details(
                         .child(label),
                 )
                 .child(
-                    div()
-                        .font_family(mono_font_family())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(format_money(Some(cost_usd), Some(cost_usd * fx), currency)),
+                    render_money_inline(
+                        Some(cost_usd),
+                        Some(cost_usd * fx),
+                        currency,
+                        px(12.0),
+                        px(10.5),
+                        FontWeight::SEMIBOLD,
+                        palette.text_primary,
+                        palette.text_secondary,
+                    )
+                    .flex_wrap()
+                    .whitespace_nowrap()
+                    .gap_y(px(0.0)),
                 )
                 .child(
                     div()
@@ -616,6 +707,9 @@ fn render_model_price_details(
         );
 
     if !m.price_periods.is_empty() {
+        let period_col = || column(if compact { 180.0 } else { 220.0 });
+        let rate_col = || div().flex_1().min_w_0().text_right();
+        let requests_col = || column(52.0).text_right();
         let mut ptable = div()
             .w_full()
             .rounded(px(8.0))
@@ -638,13 +732,13 @@ fn render_model_price_details(
                 .gap(px(8.0))
                 .text_size(px(10.5))
                 .text_color(palette.text_secondary)
-                .child(div().w(px(210.0)).child("历史调价周期 / 版本"))
-                .child(div().flex_1().text_right().child("输入 $/M"))
-                .child(div().flex_1().text_right().child("缓存读 $/M"))
-                .child(div().flex_1().text_right().child("缓存写 $/M"))
-                .child(div().flex_1().text_right().child("输出 $/M"))
-                .child(div().w(px(64.0)).text_right().child("请求"))
-                .child(div().flex_1().text_right().child("等效费用")),
+                .child(period_col().child("历史调价周期 / 版本"))
+                .child(rate_col().child("输入 $/M"))
+                .child(rate_col().child("缓存读 $/M"))
+                .child(rate_col().child("缓存写 $/M"))
+                .child(rate_col().child("输出 $/M"))
+                .child(requests_col().child("请求"))
+                .child(cost_column(compact).child("等效费用")),
         );
 
         for p in &m.price_periods {
@@ -669,58 +763,36 @@ fn render_model_price_details(
                     .gap(px(8.0))
                     .font_family(mono_font_family())
                     .text_size(px(11.0))
+                    .text_color(palette.text_secondary)
                     .child(
-                        div()
-                            .w(px(210.0))
-                            .text_color(palette.text_primary)
-                            .child(format!("{from} ~ {to} ({})", p.version)),
+                        period_col()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_color(palette.text_primary)
+                                    .child(format!("{from} ~ {to}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(palette.text_muted)
+                                    .child(p.version.clone()),
+                            ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_right()
-                            .text_color(palette.text_secondary)
-                            .child(format_rate_per_m(p.input_per_m)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_right()
-                            .text_color(palette.text_secondary)
-                            .child(format_rate_per_m(p.cache_read_per_m)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_right()
-                            .text_color(palette.text_secondary)
-                            .child(format_rate_per_m(p.cache_write_per_m)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_right()
-                            .text_color(palette.text_secondary)
-                            .child(format_rate_per_m(p.output_per_m)),
-                    )
-                    .child(
-                        div()
-                            .w(px(64.0))
-                            .text_right()
-                            .text_color(palette.text_secondary)
-                            .child(format_u64_commas(p.requests)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_right()
-                            .text_color(palette.text_primary)
-                            .child(format_money(
-                                Some(p.equivalent_usd),
-                                Some(p.equivalent_usd * fx),
-                                currency,
-                            )),
-                    ),
+                    .child(rate_col().child(format_rate_per_m(p.input_per_m)))
+                    .child(rate_col().child(format_rate_per_m(p.cache_read_per_m)))
+                    .child(rate_col().child(format_rate_per_m(p.cache_write_per_m)))
+                    .child(rate_col().child(format_rate_per_m(p.output_per_m)))
+                    .child(requests_col().child(format_u64_commas(p.requests)))
+                    .child(cost_column(compact).child(table_amount(
+                        p.equivalent_usd,
+                        p.equivalent_usd * fx,
+                        currency,
+                        compact,
+                        palette,
+                        false,
+                    ))),
             );
         }
         drawer = drawer.child(ptable);
@@ -737,6 +809,13 @@ fn render_sessions_section(
     cx: &mut Context<MainPanelView>,
 ) -> gpui::Div {
     let pal = *palette;
+    let compact = view.compact;
+    let gap = px(if compact { 8.0 } else { 12.0 });
+    let model_width = if compact { 128.0 } else { 152.0 };
+    let activity_col = || column(if compact { 78.0 } else { 90.0 });
+    let requests_col = || column(76.0).text_right();
+    let tokens_col = || column(if compact { 82.0 } else { 74.0 }).text_right();
+    let cache_col = || column(54.0).text_right();
     let query_lower = view.session_search_query.trim().to_ascii_lowercase();
     let visible_sessions = filter_and_sort_sessions(provider, view.session_order, &query_lower);
 
@@ -746,7 +825,7 @@ fn render_sessions_section(
         SelectOption::new("recent", "按最近活动排序"),
     ];
     let entity_order = cx.entity().downgrade();
-    let order_select = div().w(px(148.0)).child(render_select(
+    let order_select = column(148.0).child(render_select(
         "session-order",
         view.session_order.as_value(),
         &order_opts,
@@ -781,23 +860,26 @@ fn render_sessions_section(
             .w_full()
             .bg(palette.bg_surface)
             .px(px(12.0))
-            .py(px(7.0))
+            .py(px(7.5))
             .border_b_1()
             .border_color(palette.border_inner)
             .flex()
             .flex_row()
-            .gap(px(8.0))
+            .gap(gap)
             .text_size(px(11.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text_secondary)
-            .child(div().flex_1().min_w(px(180.0)).child("会话标题 / ID"))
-            .child(div().w(px(86.0)).child("来源"))
-            .child(div().w(px(140.0)).child("主模型"))
-            .child(div().w(px(108.0)).child("最近活动"))
-            .child(div().w(px(86.0)).text_right().child("请求明细"))
-            .child(div().w(px(84.0)).text_right().child("总 Token"))
-            .child(div().w(px(62.0)).text_right().child("缓存率"))
-            .child(div().w(px(116.0)).text_right().child("等效费用")),
+            .child(div().flex_1().min_w_0().child("会话标题 / ID"))
+            .child(column(model_width).child("主模型 / 来源"))
+            .child(activity_col().child("最近活动"))
+            .child(requests_col().child("请求明细"))
+            .child(tokens_col().child(if compact {
+                "Token / 缓存率"
+            } else {
+                "总 Token"
+            }))
+            .when(!compact, |row| row.child(cache_col().child("缓存率")))
+            .child(cost_column(compact).child("等效费用")),
     );
 
     if visible_sessions.is_empty() {
@@ -819,18 +901,71 @@ fn render_sessions_section(
             let is_expanded = view.providers_tab_provider == pid
                 && view.expanded_session_id.as_deref() == Some(sid.as_str());
             let sid_click = sid.clone();
-            let title = s
+            let custom_title = s
                 .title
                 .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(&s.session_id)
-                .to_owned();
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && *t != s.session_id.as_str());
+
+            let full_title = match custom_title {
+                Some(title) => format!("{title}\n{}", s.session_id),
+                None => s.session_id.clone(),
+            };
+            let title_col = labeled_cell(("session-title", idx), full_title, pal)
+                .flex_1()
+                .min_w_0()
+                .when_some(custom_title, |cell, title| {
+                    cell.child(
+                        cell_line()
+                            .text_color(palette.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title.to_owned()),
+                    )
+                })
+                .child(
+                    cell_line()
+                        .font_family(mono_font_family())
+                        .text_color(palette.text_primary)
+                        .when(custom_title.is_some(), |line| {
+                            line.text_size(px(10.0)).text_color(palette.text_muted)
+                        })
+                        .child(s.session_id.clone()),
+                );
+
+            let model_col = labeled_cell(
+                ("session-model", idx),
+                format!("{}\n{}", s.primary_model, s.source),
+                pal,
+            )
+            .w(px(model_width))
+            .flex_shrink_0()
+            .child(
+                cell_line()
+                    .font_family(mono_font_family())
+                    .text_size(px(11.0))
+                    .text_color(palette.text_secondary)
+                    .child(s.primary_model.clone()),
+            )
+            .child(
+                cell_line()
+                    .text_size(px(10.0))
+                    .text_color(palette.text_muted)
+                    .child(s.source.clone()),
+            );
+
+            let cache = || {
+                div()
+                    .font_family(mono_font_family())
+                    .text_color(palette.text_warn)
+                    .when(compact, |el| el.text_size(px(10.0)))
+                    .child(format!("{:.1}%", s.cache_hit_rate_pct))
+            };
 
             table = table.child(
                 div()
                     .w_full()
                     .px(px(12.0))
-                    .py(px(7.5))
+                    .py(px(8.0))
                     .border_b_1()
                     .border_color(palette.border_inner)
                     .bg(if is_expanded {
@@ -838,65 +973,23 @@ fn render_sessions_section(
                     } else {
                         gpui::transparent_black()
                     })
+                    .hover(move |st| st.bg(pal.bg_surface))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(gap)
                     .text_size(px(11.5))
+                    .child(title_col)
+                    .child(model_col)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.5))
-                            .child(
-                                div()
-                                    .text_color(palette.text_primary)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.0))
-                                    .text_color(palette.text_muted)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(s.session_id.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(86.0))
-                            .text_size(px(11.0))
-                            .text_color(palette.text_secondary)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(s.source.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(140.0))
-                            .font_family(mono_font_family())
-                            .text_size(px(11.0))
-                            .text_color(palette.text_secondary)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(s.primary_model.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(108.0))
+                        activity_col()
                             .font_family(mono_font_family())
                             .text_size(px(11.0))
                             .text_color(palette.text_muted)
                             .child(format_month_day_time(s.last_at_ms)),
                     )
                     .child(
-                        div().w(px(86.0)).flex().justify_end().child(
+                        requests_col().flex().justify_end().child(
                             div()
                                 .id(SharedString::from(format!("sess-req-btn-{idx}")))
                                 .px(px(8.0))
@@ -933,30 +1026,19 @@ fn render_sessions_section(
                         ),
                     )
                     .child(
-                        div()
-                            .w(px(84.0))
-                            .text_right()
+                        tokens_col()
+                            .flex()
+                            .flex_col()
+                            .items_end()
                             .font_family(mono_font_family())
                             .text_color(palette.text_primary)
-                            .child(format_tokens(s.total_tokens, true)),
+                            .child(format_tokens(s.total_tokens, true))
+                            .when(compact, |col| col.child(cache())),
                     )
-                    .child(
-                        div()
-                            .w(px(62.0))
-                            .text_right()
-                            .font_family(mono_font_family())
-                            .text_color(palette.text_warn)
-                            .child(format!("{:.1}%", s.cache_hit_rate_pct)),
-                    )
-                    .child(
-                        div()
-                            .w(px(116.0))
-                            .text_right()
-                            .font_family(mono_font_family())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child(format_money(Some(s.cost_usd), Some(s.cost_cny), currency)),
-                    ),
+                    .when(!compact, |row| row.child(cache_col().child(cache())))
+                    .child(cost_column(compact).child(table_amount(
+                        s.cost_usd, s.cost_cny, currency, compact, palette, false,
+                    ))),
             );
 
             if is_expanded {
@@ -971,6 +1053,7 @@ fn render_sessions_section(
         .border_1()
         .border_color(palette.border_subtle)
         .bg(palette.bg_card)
+        .shadow(palette.card_shadow())
         .p(px(16.0))
         .flex()
         .flex_col()
@@ -979,9 +1062,10 @@ fn render_sessions_section(
             div()
                 .w_full()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
+                .when(compact, |header| header.flex_col())
+                .when(!compact, |header| {
+                    header.flex_row().items_center().justify_between()
+                })
                 .gap(px(10.0))
                 .child(
                     div()
@@ -1008,12 +1092,16 @@ fn render_sessions_section(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .when(compact, |controls| controls.w_full())
                         .child(
-                            div().w(px(240.0)).child(
-                                view.session_search_input
-                                    .clone()
-                                    .expect("providers tab initialized"),
-                            ),
+                            div()
+                                .when(compact, |input| input.flex_1().min_w_0())
+                                .when(!compact, |input| input.w(px(240.0)))
+                                .child(
+                                    view.session_search_input
+                                        .clone()
+                                        .expect("providers tab initialized"),
+                                ),
                         )
                         .child(order_select),
                 ),

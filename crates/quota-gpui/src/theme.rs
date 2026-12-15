@@ -1,4 +1,7 @@
-use gpui::{hsla, linear_color_stop, linear_gradient, rgba, Background, Hsla, WindowAppearance};
+use gpui::{
+    hsla, linear_color_stop, linear_gradient, point, px, rgba, Background, BoxShadow, Hsla,
+    WindowAppearance,
+};
 use quota_core::model::{
     AntiNerfStatus, ForecastStatus, FreshnessState, PillHealthTone, QuotaCardView, ThrottleStatus,
 };
@@ -93,6 +96,32 @@ impl ThemePalette {
         }
     }
 
+    pub fn card_shadow(&self) -> Vec<BoxShadow> {
+        if self.is_light {
+            vec![
+                BoxShadow {
+                    color: rgba(0x0f172a10).into(),
+                    offset: point(px(0.0), px(1.5)),
+                    blur_radius: px(4.0),
+                    spread_radius: px(0.0),
+                },
+                BoxShadow {
+                    color: rgba(0x0f172a08).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(1.5),
+                    spread_radius: px(0.0),
+                },
+            ]
+        } else {
+            vec![BoxShadow {
+                color: rgba(0x00000038).into(),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+            }]
+        }
+    }
+
     pub fn dark() -> Self {
         Self {
             is_light: false,
@@ -100,8 +129,8 @@ impl ThemePalette {
             bg_sidebar: rgba(0x0f121aff).into(),
             bg_popover: rgba(0x0f1118e3).into(),
             bg_pill: rgba(0x0f1118eb).into(),
-            bg_card: rgba(0xffffff0a).into(),
-            bg_card_hover: rgba(0xffffff11).into(),
+            bg_card: rgba(0xffffff0c).into(),
+            bg_card_hover: rgba(0xffffff13).into(),
             bg_surface: rgba(0xffffff0a).into(),
             bg_surface_hover: rgba(0xffffff16).into(),
             bg_input: rgba(0xffffff0c).into(),
@@ -109,12 +138,12 @@ impl ThemePalette {
             bg_select: rgba(0x181c28ff).into(),
             bg_track: rgba(0xffffff1f).into(),
             bg_modal_backdrop: rgba(0x000000ad).into(),
-            border_subtle: rgba(0xffffff18).into(),
-            border_inner: rgba(0xffffff11).into(),
-            border_strong: rgba(0xffffff2c).into(),
+            border_subtle: rgba(0xffffff1b).into(),
+            border_inner: rgba(0xffffff12).into(),
+            border_strong: rgba(0xffffff2f).into(),
             text_primary: rgba(0xf1f5f9ff).into(),
             text_secondary: rgba(0x94a3b8ff).into(),
-            text_muted: rgba(0x64748bff).into(),
+            text_muted: rgba(0x7c8ea6ff).into(),
             text_info: rgba(0x7dd3fcff).into(),
             text_good: rgba(0x6ee7b7ff).into(),
             text_warn: rgba(0xfcd34dff).into(),
@@ -162,8 +191,8 @@ impl ThemePalette {
             is_light: true,
             bg_app: rgba(0xf1f5f9ff).into(),
             bg_sidebar: rgba(0xf8fafcff).into(),
-            bg_popover: rgba(0xf8fafcf0).into(),
-            bg_pill: rgba(0xf8fafcf2).into(),
+            bg_popover: rgba(0xf8fafcf5).into(),
+            bg_pill: rgba(0xfffffffa).into(),
             bg_card: rgba(0xffffffff).into(),
             bg_card_hover: rgba(0xf8fafcff).into(),
             bg_surface: rgba(0x0f172a0b).into(),
@@ -173,9 +202,9 @@ impl ThemePalette {
             bg_select: rgba(0xffffffff).into(),
             bg_track: rgba(0x0f172a1c).into(),
             bg_modal_backdrop: rgba(0x0f172a6b).into(),
-            border_subtle: rgba(0x0f172a1a).into(),
-            border_inner: rgba(0x0f172a11).into(),
-            border_strong: rgba(0x0f172a30).into(),
+            border_subtle: rgba(0x0f172a1e).into(),
+            border_inner: rgba(0x0f172a12).into(),
+            border_strong: rgba(0x0f172a36).into(),
             text_primary: rgba(0x0f172aff).into(),
             text_secondary: rgba(0x475569ff).into(),
             text_muted: rgba(0x64748bff).into(),
